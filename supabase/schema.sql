@@ -715,6 +715,11 @@ create table if not exists public.meetings (
   updated_at timestamptz not null default now(),
   updated_by text
 );
+-- A meeting that repeats: 'weekly' or empty. Its first occurrence is the row's
+-- own day and time; tz is the time zone that time was set in (e.g.
+-- America/New_York), so it keeps to that clock when the clocks change.
+alter table public.meetings add column if not exists repeat text;
+alter table public.meetings add column if not exists tz text;
 create index if not exists meetings_day on public.meetings (day);
 
 drop trigger if exists touch on public.meetings;

@@ -101,6 +101,7 @@ export function fieldsFor(table, record = {}) {
       { key: "location", label: "Where", placeholder: "A room, an address or a city" },
       { key: "from", label: "Starts", type: "time", hint: "Leave empty for all day." },
       { key: "to", label: "Ends", type: "time", hint: `Your time (${deviceZone().split("/").pop().replace(/_/g, " ") || "this device"}). Teammates see it in theirs.` },
+      { key: "repeat", label: "Repeats", type: "select", wide: true, options: [{ value: "weekly", label: "Every week, same day and time" }], blank: "Doesn't repeat" },
       { key: "link", label: "Teams link", type: "url", wide: true, placeholder: "https://teams.microsoft.com/…", hint: "Paste the meeting's join link from Teams or Outlook (Copy join link). Any other call link works too." },
       { key: "people_ids", label: "Who's in it (team)", type: "multi", options: people(), groups: peopleByTeam(), none: "Add people on the Teams tab first." },
       { key: "contact_ids", label: "Who's in it (outside)", type: "multi", options: contacts(), none: "Add contacts in the CRM first." },

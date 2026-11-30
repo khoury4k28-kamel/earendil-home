@@ -63,6 +63,46 @@ const endOf = (m) => { const s = startOf(m); const e = m.ends_at ? new Date(m.en
 // The day a meeting falls on for this viewer: a timed one by their own clock.
 const dayOf = (m) => (startOf(m) ? iso(startOf(m)) : m.day);
 
+// ---------- meetings that repeat every week ----------
+// A weekly meeting keeps its first occurrence and the time zone it was set in,
+// so "Monday at noon" stays at noon there when the clocks change. Each
+// occurrence is the same meeting on a later day.
+function wallParts(date, tz) {
+  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-CA", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+    .formatToParts(date).map((x) => [x.type, +x.value]));
+  return { y: parts.year, mo: parts.month, d: parts.day, h: parts.hour, mi: parts.minute };
+}
+// The exact moment a clock in that zone reads this day and time.
+function zoned(y, mo, d, h, mi, tz) {
+  const want = Date.UTC(y, mo - 1, d, h, mi);
+  let t = want;
+  for (let i = 0; i < 2; i++) { const p = wallParts(new Date(t), tz); t += want - Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi); }
+  return new Date(t);
+}
+const safeZone = (tz) => { try { new Intl.DateTimeFormat("en", { timeZone: tz }); return tz; } catch { return deviceZone() || "UTC"; } };
+// The meeting as it falls on each day between two days: itself if it doesn't repeat.
+function occurrences(m, from, to) {
+  if (m.repeat !== "weekly") return [m];
+  const s = startOf(m);
+  const out = [];
+  if (!s) {
+    for (let d = parseDate(m.day); d && iso(d) <= to && out.length < 200; d = addDays(d, 7)) if (iso(d) >= from) out.push({ ...m, day: iso(d), series: m });
+    return out;
+  }
+  const tz = safeZone(m.tz);
+  const w = wallParts(s, tz);
+  const length = endOf(m) - s;
+  // Start near the window, not at the first occurrence, so an old series stays quick.
+  const skip = Math.max(0, Math.floor((parseDate(from) - s) / (7 * 864e5)) - 1);
+  for (let k = skip; k < skip + 200; k++) {
+    const day = new Date(Date.UTC(w.y, w.mo - 1, w.d + 7 * k));
+    const at = zoned(day.getUTCFullYear(), day.getUTCMonth() + 1, day.getUTCDate(), w.h, w.mi, tz);
+    if (iso(at) > to) break;
+    if (iso(at) >= from) out.push({ ...m, day: iso(at), starts_at: at.toISOString(), ends_at: new Date(at.getTime() + length).toISOString(), series: m });
+  }
+  return out;
+}
+
 // Is this meeting on a person's own calendar: they are in it, they set it up,
 // it is one of their teams', or it is the company's.
 export function meetingFor(m, personId) {
@@ -72,7 +112,8 @@ export function meetingFor(m, personId) {
   if (on === "team") return teamsOf(personId).some((t) => t.key === m.team_id);
   return m.owner_id === personId || (m.people_ids || []).includes(personId);
 }
-export const meetingsOn = (day, personId) => state.meetings.filter((m) => dayOf(m) === day && (personId ? meetingFor(m, personId) : placeOf(m) === "company"))
+export const meetingsOn = (day, personId) => state.meetings.filter((m) => (personId ? meetingFor(m, personId) : placeOf(m) === "company"))
+  .flatMap((m) => occurrences(m, iso(addDays(parseDate(day), -1)), iso(addDays(parseDate(day), 1)))).filter((m) => dayOf(m) === day)
   .sort((a, b) => (a.starts_at || "").localeCompare(b.starts_at || ""));
 
 // ---------- everything on the calendar, in one shape ----------
@@ -84,14 +125,21 @@ function entries() {
   const has = (ids) => (w.kind === "mine" ? ids.includes(me) : w.kind === "team" ? ids.some((id) => members.has(id)) : false);
   const myTeamKeys = new Set(teamsOf(me).map((t) => t.key));
   const out = [];
-  for (const m of state.meetings) {
-    const day = dayOf(m);
-    if (!day) continue;
-    const on = placeOf(m);
-    if (!(on === "company" || (w.kind === "mine" && meetingFor(m, me)) || (w.kind === "team" && on === "team" && m.team_id === w.key))) continue;
-    const s = startOf(m);
-    out.push({ key: "m:" + m.id, kind: "meeting", day, title: m.title, rec: m, start: s, end: endOf(m), sort: s ? pad(s.getHours()) + pad(s.getMinutes()) : "0000", fixed: !canEdit(m),
-      open: () => openMeeting(m.id), move: (to) => moveMeeting(m, to) });
+  // Repeating meetings are laid out from a little before what is on screen to a few months on.
+  const monthStart = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  const from = iso(addDays(new Date(Math.min(monthStart, new Date())), -8));
+  const to = iso(addDays(new Date(Math.max(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0), new Date())), 100));
+  for (const series of state.meetings) {
+    const on = placeOf(series);
+    if (!(on === "company" || (w.kind === "mine" && meetingFor(series, me)) || (w.kind === "team" && on === "team" && series.team_id === w.key))) continue;
+    for (const m of occurrences(series, from, to)) {
+      const day = dayOf(m);
+      if (!day) continue;
+      const s = startOf(m);
+      // One occurrence of a weekly meeting can't be moved by itself: the series is edited.
+      out.push({ key: "m:" + m.id + ":" + day, kind: "meeting", day, title: m.title, rec: m, start: s, end: endOf(m), sort: s ? pad(s.getHours()) + pad(s.getMinutes()) : "0000", fixed: !canEdit(series) || Boolean(m.series),
+        open: () => openMeeting(series.id, m), move: (to) => moveMeeting(series, to) });
+    }
   }
   for (const t of state.tasks) {
     const work = workOf(t);
@@ -152,14 +200,14 @@ const dropDay = (day) => ({
 // The form asks for a day and, if it has one, a start and an end on the
 // person's own clock. Those become one exact moment.
 function fromForm(v) {
-  const { date, from, to, belongs, on, ...rest } = v;
+  const { date, from, to, belongs, on, repeat, ...rest } = v;
   const d = parseDate(date);
   const at = (hhmm) => { const [hh, mm] = hhmm.split(":").map(Number); return new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm); };
   const s = from ? at(from) : null;
   let e = s && to ? at(to) : null;
   if (s && e && e <= s) e = addDays(e, 1);   // ends after midnight
   const [kind, id] = String(belongs || "").split(/:(.*)/s);
-  return { ...rest, company_wide: on === "company", team_id: on === "company" || on === "mine" ? null : on, day: date, starts_at: s ? s.toISOString() : null, ends_at: s ? (e || new Date(s.getTime() + 60 * 60000)).toISOString() : null,
+  return { ...rest, repeat: repeat || null, company_wide: on === "company", team_id: on === "company" || on === "mine" ? null : on, day: date, starts_at: s ? s.toISOString() : null, ends_at: s ? (e || new Date(s.getTime() + 60 * 60000)).toISOString() : null,
     deal_id: kind === "deal" ? id : null, project_id: kind === "project" ? id : null };
 }
 export function editMeeting(meeting, defaults = {}) {
@@ -186,6 +234,8 @@ export function editMeeting(meeting, defaults = {}) {
     saveLabel: meeting ? "Save" : "Add meeting",
     onSave: async (raw) => {
       const values = fromForm(raw);
+      // A weekly meeting holds its time in the zone it was first set in.
+      values.tz = values.repeat ? meeting?.tz || deviceZone() || null : null;
       if (meeting) return update("meetings", meeting.id, values);
       const row = await create("meetings", { owner_id: me, ...values });
       // Show the calendar it went on, at its day.
@@ -195,7 +245,7 @@ export function editMeeting(meeting, defaults = {}) {
     onDelete: meeting ? async () => {
       const copy = { ...meeting };
       await remove("meetings", meeting.id);
-      toast("Meeting deleted.", ["Undo", () => create("meetings", copy)]);
+      toast(meeting.repeat ? "Weekly meeting deleted, every week of it." : "Meeting deleted.", ["Undo", () => create("meetings", copy)]);
     } : null,
   });
 }
@@ -222,9 +272,10 @@ const joinBtn = (m, cls = "cal-join", long = false) => {
     onclick: (ev) => ev.stopPropagation() }, long && isTeams(link) ? "Join on Teams" : "Join");
 };
 
-export function openMeeting(id) {
-  const m = byId("meetings", id);
-  if (!m) return;
+export function openMeeting(id, occurrence) {
+  const series = byId("meetings", id);
+  if (!series) return;
+  const m = occurrence || series;
   const people = (m.people_ids || []).map((x) => byId("people", x)).filter(Boolean);
   const outside = (m.contact_ids || []).map((x) => byId("contacts", x)).filter(Boolean);
   const work = workOf(m);
@@ -235,6 +286,7 @@ export function openMeeting(id) {
     title: m.title,
     body: h("div", { class: "block" }, kv([
       ["When", h("div", null, h("b", null, whenText(m)), startOf(m) && h("div", { class: "muted small" }, `Your time (${zoneCity(deviceZone()) || "this device"})`))],
+      ["Repeats", series.repeat === "weekly" && `Every ${DAYS_LONG[((startOf(m) || parseDate(m.day)).getDay() + 6) % 7]}`],
       ["Where", m.location],
       [isTeams(link) ? "Teams" : "Link", link && h("div", { class: "mt-link" },
         h("a", { class: "link", href: link, target: "_blank", rel: "noopener noreferrer" }, isTeams(link) ? "Join on Microsoft Teams" : "Join the call"),
@@ -250,7 +302,7 @@ export function openMeeting(id) {
       ["Notes", m.notes && h("div", { class: "prose" }, m.notes)],
     ])),
     foot: [h("div", { class: "actions" }), h("div", { class: "actions" },
-      canEdit(m) && h("button", { class: "btn", type: "button", onclick: go(() => editMeeting(m)) }, "Edit"),
+      canEdit(series) && h("button", { class: "btn", type: "button", onclick: go(() => editMeeting(series)) }, series.repeat ? "Edit every week" : "Edit"),
       joinBtn(m, "btn btn--primary", true))],
   });
 }
