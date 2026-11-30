@@ -12,6 +12,11 @@ export const config = {
   // its list: this is the last part of that address (its URL in the list).
   readLogFunction: "swift-task",
 
+  // The connector for AI tools is an Edge Function too (supabase/functions/
+  // hub-mcp). The last part of its address goes here once it is deployed;
+  // until then "Connect an AI tool" says it isn't switched on.
+  connectorFunction: "",
+
   // Sign-in is for the team's own addresses only.
   emailDomain: "earendilrobotics.com",
 

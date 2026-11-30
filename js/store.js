@@ -2,6 +2,7 @@
 // every screen uses. A "backend" (local preview or Supabase) does the saving.
 
 import { toast } from "./ui.js";
+import * as ms from "./msfiles.js";
 
 export const TABLES = ["people", "teams", "goals", "milestones", "tasks", "projects", "deals", "contacts", "activity"];
 
@@ -13,6 +14,7 @@ export const state = {
   documents: [], documentsBase: "", documentsUpdated: null,   // decks and materials
   documentsEditable: false,                                    // can documents be added and changed here?
   fileUrls: {},                                                // storage path -> an address the browser can open
+  files: { on: false, connected: false, error: null },         // document files kept in Microsoft 365: switched on? connected in this tab?
   online: [],                                                  // teammates with the hub open now: { email, active }
   logs: [], logsReady: false,                                  // the viewer's own log entries, and whether the database can hold them
   slack_suggestions: [], slackReady: false,                    // updates Slack messages imply, waiting for a person's yes or no
@@ -79,6 +81,12 @@ export async function init(b) {
   state.radarBase = data.radarBase || "";
   await signDocuments();
   state.me = { id: null, email: b.me.email, name: null, label: "", fallback: b.me.label };
+  // Document files in Microsoft 365: where they are is a team setting. A
+  // browser that has connected before reconnects quietly (it leaves for
+  // Microsoft and comes straight back); the files then load in the background.
+  ms.setup(state.settings.microsoft_files);
+  if (state.mode === "live" && ms.autoConnect(b.me.email)) return;
+  loadMsFiles();
   b.onChange(applyRemote);
   if (b.presence) b.presence((list) => { state.online = list; emit(); });
   emit();
@@ -109,7 +117,11 @@ function applyRemote({ table, eventType, new: row, old }) {
     else state[table] = [...state[table], row];
   } else return;
   emit();
-  if (table === "documents") signDocuments().then((added) => added && emit());
+  if (table === "documents") {
+    signDocuments().then((added) => added && emit());
+    if (state.files.connected && state.documents.some((d) => isMs(d.file) && !state.fileUrls[d.thumb])) loadMsFiles();
+  }
+  if (table === "settings" && (row || old).key === "microsoft_files") { ms.setup(state.settings.microsoft_files); loadMsFiles(); }
 }
 
 const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
@@ -176,6 +188,8 @@ export function setLocal(table, id, patch) {
 // Asks the reader what a log entry means. Null where there is no reader (preview).
 export const canReadLogs = () => Boolean(backend?.readLog);
 export const readLog = (id, today) => backend.readLog(id, today);
+// The viewer's AI-tool connections: list, create (returns the new key once), remove.
+export const connector = () => backend?.connector || null;
 
 export function addNote(entityType, entityId, body) {
   // author and created_at are sent so the note shows at once; the database
@@ -187,13 +201,18 @@ export function addNote(entityType, entityId, body) {
 }
 
 // ---------- documents: the files behind them ----------
-// A document row names two files in private storage: the file itself and its
-// thumbnail. fileUrl turns such a path into an address the browser can open.
-export const fileUrl = (path) => state.fileUrls[path] || (state.mode === "live" ? "" : state.documentsBase + path);
-// Live: ask for signed addresses for any file that doesn't have one yet.
+// A document row names two files: the file itself and its thumbnail. They are
+// either paths in the database's private storage, or, once the team's
+// Microsoft 365 holds the files, "ms:<item id>" and "ms:<item id>#thumb".
+// fileUrl turns either into an address the browser can open.
+export const fileUrl = (path) => state.fileUrls[path] || (state.mode === "live" || isMs(path) ? "" : state.documentsBase + path);
+const isMs = (path) => typeof path === "string" && path.startsWith("ms:");
+const msId = (path) => path.slice(3).split("#")[0];
+const msPaths = (id) => ({ file: `ms:${id}`, thumb: `ms:${id}#thumb` });
+// Live: ask for signed addresses for any stored file that doesn't have one yet.
 async function signDocuments() {
   if (state.mode !== "live") return false;
-  const need = state.documents.flatMap((d) => [d.file, d.thumb]).filter((p) => p && !state.fileUrls[p]);
+  const need = state.documents.flatMap((d) => [d.file, d.thumb]).filter((p) => p && !isMs(p) && !state.fileUrls[p]);
   if (!need.length) return false;
   try { state.fileUrls = { ...state.fileUrls, ...(await backend.signFiles("documents", need)) }; } catch (err) { console.warn(err); return false; }
   return true;
@@ -201,11 +220,85 @@ async function signDocuments() {
 const slug = (text) => String(text).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || "document";
 const tail = () => Math.random().toString(36).slice(2, 8);
 const EXT = { "application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp" };
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
 
-// Sends a file and its thumbnail to storage and returns what the row needs.
-// The name ends in a few random letters, so a replaced file never shows an old
-// copy the browser kept.
-async function storeFiles(id, file, thumb) {
+// ---------- documents in Microsoft 365 ----------
+// What the library holds, as last listed: used to keep file names apart and to
+// show files that were put straight into SharePoint.
+let msItems = [];
+const KIND = [[/pdf$/, "PDF"], [/^image\//, "Image"], [/presentation/, "Slides"], [/wordprocessing|msword/, "Document"], [/spreadsheet|excel/, "Spreadsheet"], [/^video\//, "Video"]];
+const kindOf = (type) => (KIND.find(([re]) => re.test(type || "")) || [null, "File"])[1];
+const titleOf = (name) => name.replace(/\.[a-z0-9]+$/i, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim() || name;
+// A file in the library that no document row names yet shows with its file
+// name as the title, until someone edits it. Its id never changes, so a pin holds.
+const unfiled = (i) => ({
+  id: "sp-" + i.id.toLowerCase(), title: titleOf(i.name), category: "New in SharePoint", audience: "internal", kind: kindOf(i.type),
+  ...msPaths(i.id), size: i.size, date: (i.modified || "").slice(0, 10) || null, archive: false, unfiled: true,
+});
+
+export async function loadMsFiles() {
+  const error = ms.takeError();
+  if (!ms.on()) { state.files = { on: false, connected: false, error: null }; return; }
+  if (!(await ms.connected())) { state.files = { on: true, connected: false, error }; emit(); return; }
+  try { msItems = await ms.list(); } catch (err) {
+    console.warn(err);
+    const why = err.code === 403 || err.code === 404
+      ? "Microsoft says this account can't open the document library. Ask your Microsoft 365 admin to add you to the site."
+      : "The document library couldn't be read. Check your connection and reload.";
+    state.files = { on: true, connected: err.code !== "disconnected" && err.code !== 401, error: err.code === "disconnected" || err.code === 401 ? null : why };
+    emit();
+    return;
+  }
+  state.files = { on: true, connected: true, error: null };
+  const named = new Set(state.documents.filter((d) => !d.unfiled && isMs(d.file)).map((d) => msId(d.file)));
+  state.documents = [...state.documents.filter((d) => !d.unfiled), ...msItems.filter((i) => !named.has(i.id)).map(unfiled)];
+  const urls = { ...state.fileUrls };
+  for (const i of msItems) urls[msPaths(i.id).file] = i.url;
+  state.fileUrls = urls;
+  emit();
+  // Pictures arrive a few at a time; a document shows once its own is in.
+  const need = msItems.filter((i) => !state.fileUrls[msPaths(i.id).thumb]);
+  for (let at = 0; at < need.length; at += 6) {
+    await Promise.all(need.slice(at, at + 6).map(async (i) => {
+      const t = await ms.thumb(i.id);
+      if (!t) return;
+      state.documents = state.documents.map((d) => (d.unfiled && d.file === msPaths(i.id).file ? { ...d, w: t.w, h: t.h } : d));
+      state.fileUrls = { ...state.fileUrls, [msPaths(i.id).thumb]: t.url };
+    }));
+    emit();
+  }
+}
+// Sends the person to Microsoft to connect this browser; they come back to the same place.
+export const connectFiles = () => ms.connect({ hint: state.me.email });
+export const forgetFiles = () => ms.forget();
+
+// A name nobody else in the library has: the file's own, with a few letters added if it is taken.
+function freeName(wanted) {
+  const clean = wanted.replace(/["*:<>?/\\|#%]+/g, " ").replace(/\s+/g, " ").trim().replace(/^[.~]+/, "") || "document";
+  const taken = new Set(msItems.map((i) => i.name.toLowerCase()));
+  if (!taken.has(clean.toLowerCase())) return clean;
+  const dot = clean.lastIndexOf(".");
+  return dot > 0 ? `${clean.slice(0, dot)}-${tail()}${clean.slice(dot)}` : `${clean}-${tail()}`;
+}
+const extOf = (name) => (name.match(/\.([a-z0-9]+)$/i) || [, ""])[1].toLowerCase();
+
+// Sends a file where the team keeps them and returns what the row needs.
+// `over` is the path of the file it replaces, if any.
+async function storeFiles(id, file, thumb, over = null) {
+  const facts = { w: thumb.w, h: thumb.h, size: file.size, pages: thumb.pages || null, kind: file.type === "application/pdf" ? "PDF" : "Image" };
+  if (ms.on()) {
+    // Same kind of file: a new version of the same item, so Microsoft keeps
+    // its history. Otherwise a new item under the new file's own name.
+    const same = over && isMs(over) && msItems.find((i) => i.id === msId(over));
+    const item = same && extOf(same.name) === EXT[file.type] ? await ms.replace(same.id, file, file.type) : await ms.upload(freeName(file.name || `${id}.${EXT[file.type]}`), file, file.type);
+    msItems = [...msItems.filter((i) => i.id !== item.id), item];
+    const paths = msPaths(item.id);
+    // Whoever added it sees the picture drawn in this browser; teammates get Microsoft's.
+    state.fileUrls = { ...state.fileUrls, [paths.file]: item.url, [paths.thumb]: URL.createObjectURL(thumb.blob) };
+    return { ...paths, ...facts };
+  }
+  // The name ends in a few random letters, so a replaced file never shows an
+  // old copy the browser kept.
   const stem = `${id}-${tail()}`;
   const paths = { file: `files/${stem}.${EXT[file.type]}`, thumb: `thumbs/${stem}.jpg` };
   await backend.putFile("documents", paths.file, file, file.type);
@@ -215,33 +308,82 @@ async function storeFiles(id, file, thumb) {
   }
   // Whoever added it sees it at once, from the copy already in the browser.
   state.fileUrls = { ...state.fileUrls, [paths.file]: URL.createObjectURL(file), [paths.thumb]: URL.createObjectURL(thumb.blob) };
-  return { ...paths, w: thumb.w, h: thumb.h, size: file.size, pages: thumb.pages || null, kind: file.type === "application/pdf" ? "PDF" : "Image" };
+  return { ...paths, ...facts };
 }
-const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+// Takes files away from wherever they are kept. In Microsoft 365 that means the recycle bin.
+async function dropFiles(paths) {
+  const stored = paths.filter((p) => p && !isMs(p));
+  const items = [...new Set(paths.filter(isMs).map(msId))];
+  if (stored.length) await backend.removeFiles("documents", stored);
+  for (const id of items) { await ms.remove(id); msItems = msItems.filter((i) => i.id !== id); }
+}
 
 export async function addDocument(file, thumb, details) {
   const id = `${slug(details.title)}-${tail()}`;
   let stored;
   try { stored = await storeFiles(id, file, thumb); } catch (err) { console.error(err); return null; }
   const row = await create("documents", { id, ...details, ...stored, date: today(), archive: false });
-  if (!row) backend.removeFiles("documents", [stored.file, stored.thumb]).catch(() => {});
+  if (!row) dropFiles([stored.file, stored.thumb]).catch(() => {});
   return row;
 }
 // A new version of the same document: it keeps its place, its pins and its details.
 export async function replaceDocumentFile(id, file, thumb) {
   const doc = byId("documents", id);
-  if (!doc) return false;
+  if (!doc || doc.unfiled) return false;
   let stored;
-  try { stored = await storeFiles(id, file, thumb); } catch (err) { console.error(err); return false; }
+  try { stored = await storeFiles(id, file, thumb, doc.file); } catch (err) { console.error(err); return false; }
   const done = await update("documents", id, { ...stored, date: today() });
-  backend.removeFiles("documents", done ? [doc.file, doc.thumb] : [stored.file, stored.thumb]).catch((err) => console.warn(err));
+  // Whichever copy lost goes, unless it is the very item that was just given a new version.
+  const [gone, kept] = done ? [[doc.file, doc.thumb], [stored.file, stored.thumb]] : [[stored.file, stored.thumb], [doc.file, doc.thumb]];
+  dropFiles(gone.filter((p) => !kept.includes(p))).catch((err) => console.warn(err));
   return done;
 }
 export async function removeDocument(id) {
   const doc = byId("documents", id);
-  if (!doc || !(await remove("documents", id))) return false;
-  backend.removeFiles("documents", [doc.file, doc.thumb]).catch((err) => console.warn(err));
+  if (!doc) return false;
+  if (doc.unfiled || isMs(doc.file)) {
+    // The file first: a row with no file is tidy, a file with no row would come back as "new".
+    try { await dropFiles([doc.file]); } catch (err) { console.error(err); toast("Microsoft didn't remove the file, so nothing was changed."); return false; }
+    if (doc.unfiled) { state.documents = state.documents.filter((d) => d.id !== id); emit(); return true; }
+    return remove("documents", id);
+  }
+  if (!(await remove("documents", id))) return false;
+  dropFiles([doc.file, doc.thumb]).catch((err) => console.warn(err));
   return true;
+}
+// Saves the details of a document, giving a file found in SharePoint its row the first time.
+export async function saveDocument(doc, values) {
+  if (!doc.unfiled) return update("documents", doc.id, values);
+  const { unfiled: _, ...row } = { ...doc, ...values };
+  state.documents = state.documents.filter((d) => d.id !== doc.id);
+  return Boolean(await create("documents", row));
+}
+
+// Documents still kept in the database's storage, and the one-off move of
+// them into Microsoft 365. Each file is copied, checked, then the row is
+// pointed at the new copy and the old one removed. Returns how many moved.
+export const documentsToMove = () => (state.files.connected ? state.documents.filter((d) => !d.unfiled && !isMs(d.file) && state.fileUrls[d.file]) : []);
+export async function moveToMicrosoft(onStep = () => {}) {
+  const todo = documentsToMove();
+  let moved = 0;
+  for (const doc of todo) {
+    onStep(moved, todo.length, doc);
+    try {
+      const res = await fetch(state.fileUrls[doc.file]);
+      if (!res.ok) throw new Error("The stored file couldn't be opened");
+      const blob = await res.blob();
+      const item = await ms.upload(freeName(`${doc.title}.${extOf(doc.file) || "pdf"}`), blob, blob.type);
+      if (item.size !== blob.size) { await ms.remove(item.id).catch(() => {}); throw new Error("The copy didn't match"); }
+      msItems = [...msItems, item];
+      const paths = msPaths(item.id);
+      state.fileUrls = { ...state.fileUrls, [paths.file]: item.url, [paths.thumb]: state.fileUrls[doc.thumb] };
+      if (!(await update("documents", doc.id, paths))) { await ms.remove(item.id).catch(() => {}); msItems = msItems.filter((i) => i.id !== item.id); continue; }
+      await backend.removeFiles("documents", [doc.file, doc.thumb]).catch((err) => console.warn(err));
+      moved++;
+    } catch (err) { console.error(err); }
+  }
+  onStep(moved, todo.length, null);
+  return { moved, total: todo.length };
 }
 
 // ---------- pinned documents: each person's own ----------

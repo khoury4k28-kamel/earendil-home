@@ -9,7 +9,7 @@
 
 import { config } from "./config.js";
 import { h } from "./ui.js";
-import { init, setViewAs } from "./store.js";
+import { init, setViewAs, forgetFiles } from "./store.js";
 import { previewBackend, supabaseClient, supabaseBackend } from "./backends.js";
 
 const SESSION = "hub-session";
@@ -132,6 +132,7 @@ async function previewGate() {
 export async function signOut() {
   if (client) await client.auth.signOut();
   try { localStorage.removeItem(SESSION); } catch { /* ignore */ }
+  forgetFiles();   // the Microsoft files connection ends with the sign-in
   setViewAs(null);
   location.reload();
 }

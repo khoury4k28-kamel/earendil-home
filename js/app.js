@@ -9,6 +9,7 @@ import { state, subscribe, isOpenDeal, recordPresence, setViewAs, viewingAs, sor
 import { deviceZone } from "./places.js";
 import { signIn, signOut } from "./auth.js";
 import { openLog, logReady } from "./log.js";
+import { openConnect } from "./connect.js";
 import { simulateSlack } from "./slack.js";
 import * as home from "./views/home.js";
 import * as teams from "./views/teams.js";
@@ -113,7 +114,7 @@ function viewAsPicker() {
 
 // Preview has no Slack, so a message can be typed in to try the feed.
 const palette = () => ready && openPalette([["About Earendil", home.openAbout]],
-  [...(logReady() ? [["Log my day", openLog]] : []), ...(state.mode === "preview" ? [["Try a Slack message (preview)", simulateSlack]] : [])]);
+  [...(logReady() ? [["Log my day", openLog]] : []), ["Connect an AI tool", openConnect], ...(state.mode === "preview" ? [["Try a Slack message (preview)", simulateSlack]] : [])]);
 
 function render() {
   if (!ready) return;
@@ -136,13 +137,13 @@ function render() {
 }
 
 function accountDialog() {
-  openDialog({
+  const close = openDialog({
     title: "Your account",
     body: h("div", { class: "block" },
       h("div", null, "Signed in as ", h("b", null, signedInName()), "."),
       personForEmail(state.me.email) ? h("div", { class: "muted" }, state.me.email)
         : h("div", { class: "muted small" }, "This address isn't matched to anyone on Teams yet. Home will ask which one is you.")),
-    foot: [h("span"), h("button", { class: "btn", type: "button", onclick: signOut }, "Sign out")],
+    foot: [h("button", { class: "btn", type: "button", onclick: () => { close(); openConnect(); } }, "Connect an AI tool"), h("button", { class: "btn", type: "button", onclick: signOut }, "Sign out")],
   });
 }
 

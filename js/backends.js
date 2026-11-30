@@ -40,6 +40,21 @@ export async function previewBackend(seedUrl, { documents, radar } = {}) {
     async putFile() {},
     async removeFiles() {},
     async insert() {}, async update() {}, async remove() {}, async setSetting() {},
+    // Stand-in connections, so the screen can be tried. These keys open nothing.
+    connector: (() => {
+      let rows = [];
+      const rand = () => crypto.randomUUID().replaceAll("-", "");
+      return {
+        async list() { return rows; },
+        async create(label) {
+          const key = "preview_" + rand() + rand();
+          const row = { id: rand(), label, hint: key.slice(-4), created_at: new Date().toISOString(), last_used_at: null, expires_at: new Date(Date.now() + 90 * 86400000).toISOString() };
+          rows = [...rows, row];
+          return { id: row.id, key };
+        },
+        async remove(id) { rows = rows.filter((r) => r.id !== id); },
+      };
+    })(),
     onChange() {},
   };
 }
@@ -137,6 +152,13 @@ export function supabaseBackend(client, user) {
     setSetting: (key, value) => ok(client.from("settings").upsert({ key, value })),
     // Has the reader work out what a log entry means. It saves its suggestion
     // on the entry and returns it; a failure carries a short code.
+    // AI-tool connections. The database makes each key and keeps only its
+    // fingerprint; a person sees and removes their own connections only.
+    connector: {
+      list: () => ok(client.from("mcp_keys").select("id, label, hint, created_at, last_used_at, expires_at").order("created_at")),
+      create: (label) => ok(client.rpc("mcp_new_key", { p_label: label })),
+      remove: (id) => ok(client.from("mcp_keys").delete().eq("id", id)),
+    },
     async readLog(id, today) {
       const { data, error } = await client.functions.invoke(config.readLogFunction || "read-log", { body: { log_id: id, today } });
       if (error) {

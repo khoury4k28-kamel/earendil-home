@@ -1175,3 +1175,23 @@ button.tidy__title:hover { text-decoration: underline; text-underline-offset: 3p
   .logside--mini { flex-direction: row; justify-content: flex-start; height: auto; }
   .logside__grip { display: none; }
 }
+
+/* ---------- Connect an AI tool ---------- */
+.conn { display: flex; flex-direction: column; gap: 16px; }
+.conn__new { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--line-2); border-radius: var(--r-m); background: var(--soft); }
+.conn__field { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.conn__label { font-size: 13px; font-weight: 600; }
+.conn__label .muted { font-weight: 400; }
+.conn__value { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 6px 6px 12px; border: 1px solid var(--line-2); border-radius: var(--r-s); background: var(--bg); }
+.conn__value--tall { align-items: flex-start; }
+.conn__code { flex: 1; min-width: 0; margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; line-height: 1.5; overflow-x: auto; white-space: pre; }
+.conn__list { display: flex; flex-direction: column; }
+.conn__row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.conn__row:first-child { border-top: 0; }
+.conn__main { flex: 1; min-width: 0; }
+.conn__add { display: flex; gap: 8px; }
+.conn__add .input { flex: 1; min-width: 0; }
+
+/* Documents: the "connect to Microsoft" and "move the old files" lines */
+.filesgate { flex-direction: row; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; text-align: left; }
+.filesgate > div { flex: 1 1 320px; }

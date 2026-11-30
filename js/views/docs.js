@@ -5,7 +5,7 @@
 
 import { h, fmtDate, plural, refresh, toast, openDialog } from "../ui.js";
 import { openForm } from "../form.js";
-import { state, pinnedDocs, togglePin, fileUrl, update, addDocument, replaceDocumentFile, removeDocument } from "../store.js";
+import { state, pinnedDocs, togglePin, fileUrl, saveDocument, addDocument, replaceDocumentFile, removeDocument, connectFiles, documentsToMove, moveToMicrosoft } from "../store.js";
 import { ACCEPT, refusal, makeThumb } from "../thumbs.js";
 
 let cat = "all";
@@ -67,7 +67,7 @@ function card(d, big, pinned) {
         d.live && h("a", { class: "doc__live", href: d.live, target: "_blank", rel: "noopener noreferrer" }, "Live deck →")),
       state.documentsEditable && h("div", { class: "doc__tools" },
         h("button", { class: "doc__tool", type: "button", onclick: () => editDocument(d) }, "Edit"),
-        h("button", { class: "doc__tool", type: "button", onclick: () => pickFile((file) => replaceWith(d, file)) }, "Replace file"))));
+        !d.unfiled && h("button", { class: "doc__tool", type: "button", onclick: () => pickFile((file) => replaceWith(d, file)) }, "Replace file"))));
 }
 
 // ---------- adding and changing ----------
@@ -109,7 +109,7 @@ function editDocument(d) {
       { key: "note", label: "Note", type: "textarea", placeholder: "One line on what it is or when to use it" },
       { key: "live", label: "Link to the live deck", wide: true, placeholder: "https://" },
     ],
-    onSave: (v) => update("documents", d.id, { ...v, live: liveLink(v.live) }),
+    onSave: (v) => saveDocument(d, { ...v, live: liveLink(v.live) }),
     onDelete: async () => { if (await removeDocument(d.id)) toast("Removed."); },
   });
 }
@@ -179,13 +179,44 @@ function addDialog(first) {
   form.addEventListener("submit", (e) => { e.preventDefault(); submit(); });
   if (first) take(first);
 }
-const addButton = () => state.documentsEditable && h("button", { class: "btn btn--primary", type: "button", onclick: () => addDialog() }, "Add document");
+// Once the files are kept in Microsoft 365, adding needs this browser connected to it.
+const filesOff = () => state.files.on && !state.files.connected;
+const addButton = () => state.documentsEditable && !filesOff() && h("button", { class: "btn btn--primary", type: "button", onclick: () => addDialog() }, "Add document");
+
+// The files are in the company's Microsoft 365. Each browser connects once;
+// after that it reconnects by itself.
+function connectBlock() {
+  if (!state.files.on || (state.files.connected && !state.files.error)) return null;
+  return h("div", { class: "empty filesgate" },
+    h("div", null, h("b", null, state.files.connected ? "The document library couldn't be opened." : "Documents are kept in Earendil's Microsoft 365."),
+      " ", state.files.error || "Connect once on this browser to see them."),
+    !state.files.connected && h("button", { class: "btn btn--primary", type: "button", onclick: () => connectFiles() }, "Connect to Microsoft"));
+}
+
+// One-off: documents added before the switch are still in the old storage.
+let moving = null;
+function moveBlock() {
+  const left = documentsToMove();
+  if (!state.documentsEditable || (!left.length && !moving)) return null;
+  const start = async () => {
+    moving = "Starting…";
+    refresh();
+    const { moved, total } = await moveToMicrosoft((done, of, doc) => { moving = doc ? `Moving ${done + 1} of ${of}: ${doc.title}` : null; refresh(); });
+    moving = null;
+    refresh();
+    toast(moved === total ? `Moved ${plural(moved, "document")} to Microsoft 365.` : `Moved ${moved} of ${total}. The rest stayed where they were; try again.`);
+  };
+  return h("div", { class: "empty filesgate" },
+    h("div", null, h("b", null, moving || `${plural(left.length, "document")} still in the old storage.`),
+      moving ? "" : " Moving copies each file into Microsoft 365, then removes the old copy. Pins and details are kept."),
+    !moving && h("button", { class: "btn", type: "button", onclick: start }, "Move to Microsoft 365"));
+}
 
 export function render() {
   const all = state.documents.filter((d) => d.thumb && url(d.thumb));   // no picture to show yet: not listed
   if (!all.length) {
     return h("main", { class: "page" }, h("div", { class: "page-head" }, h("h1", { class: "h1" }, "Documents"), addButton()),
-      h("div", { class: "empty" }, h("div", null, h("b", null, "No documents yet."))));
+      connectBlock() || h("div", { class: "empty" }, h("div", null, h("b", null, "No documents yet."))));
   }
   const cats = [...new Set(all.map((d) => d.category))];
   const q = query.trim().toLowerCase();
@@ -204,6 +235,7 @@ export function render() {
 
   return h("main", { class: "page" },
     h("div", { class: "page-head" }, h("div", { class: "title-line" }, h("h1", { class: "h1" }, "Documents"), h("span", { class: "muted" }, line)), addButton()),
+    connectBlock(), moveBlock(),
     // Pins stay in view whichever section is picked; only a search sets them aside.
     !q && h("section", { class: "sec" },
       h("div", { class: "sec__head" }, h("h2", { class: "sec__title" }, pinned.length ? `Pinned · ${pinned.length}` : "Pinned")),

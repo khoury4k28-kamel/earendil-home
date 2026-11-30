@@ -599,3 +599,93 @@ revoke execute on function public.slack_open(text) from public, anon;
 grant execute on function public.slack_open(text) to authenticated;
 revoke execute on function public.slack_save(jsonb) from public, anon;
 grant execute on function public.slack_save(jsonb) to authenticated;
+
+-- ---------------------------------------------------------------- AI connector
+-- Lets a person connect an AI tool to the hub, to read it. Each connection has
+-- its own key. The key is shown once, when it is made; only its fingerprint is
+-- kept here, so nobody can read a key back out of this table. A key reads what
+-- the team can read, never the Log's private entries, and can change nothing.
+-- It stops working when it expires, when its owner removes it, or when its
+-- owner leaves the team list.
+create table if not exists public.mcp_keys (
+  id text primary key default gen_random_uuid()::text,
+  email text not null,                 -- whose key: their verified sign-in address
+  label text not null default 'AI tool',
+  key_hash text not null unique,       -- SHA-256 of the key
+  hint text,                           -- its last four characters, to tell keys apart
+  created_at timestamptz not null default now(),
+  last_used_at timestamptz,
+  expires_at timestamptz not null default (now() + interval '90 days')
+);
+
+alter table public.mcp_keys enable row level security;
+revoke all on public.mcp_keys from anon, authenticated;
+grant select (id, email, label, hint, created_at, last_used_at, expires_at) on public.mcp_keys to authenticated;
+grant delete on public.mcp_keys to authenticated;
+drop policy if exists "connector: owner reads" on public.mcp_keys;
+drop policy if exists "connector: owner removes" on public.mcp_keys;
+create policy "connector: owner reads" on public.mcp_keys for select to authenticated
+  using ((select public.is_member()) and email = (select public.my_email()));
+create policy "connector: owner removes" on public.mcp_keys for delete to authenticated
+  using ((select public.is_member()) and email = (select public.my_email()));
+
+-- Makes a new key for the signed-in person and returns it, this once.
+create or replace function public.mcp_new_key(p_label text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  who text := (select public.my_email());
+  v_key text;
+  v_id text;
+begin
+  if who is null or not (select public.can_write()) then raise exception 'not allowed' using errcode = '42501'; end if;
+  delete from public.mcp_keys where expires_at < now() - interval '30 days';
+  if (select count(*) from public.mcp_keys where email = who) >= 10 then
+    raise exception 'too many connections: remove one first' using errcode = 'P0001';
+  end if;
+  v_key := 'ehk_' || replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', '');
+  insert into public.mcp_keys (email, label, key_hash, hint)
+    values (who, left(coalesce(nullif(btrim(p_label), ''), 'AI tool'), 60), encode(sha256(convert_to(v_key, 'UTF8')), 'hex'), right(v_key, 4))
+    returning id into v_id;
+  return jsonb_build_object('id', v_id, 'key', v_key);
+end;
+$$;
+revoke execute on function public.mcp_new_key(text) from public, anon;
+grant execute on function public.mcp_new_key(text) to authenticated;
+
+-- What a connected AI tool may read, handed over in one piece. Called by the
+-- connector function with the key it was given; an unknown, expired or
+-- orphaned key gets nothing. Left out on purpose: the Log's entries, the team
+-- list, contacts' email addresses and phone numbers, and where files are kept.
+create or replace function public.mcp_open(p_key text)
+returns jsonb language plpgsql security definer set search_path = '' as $$
+declare
+  v_id text;
+  v_email text;
+begin
+  if p_key is null or length(p_key) < 40 or length(p_key) > 200 then return null; end if;
+  select k.id, k.email into v_id, v_email
+    from public.mcp_keys k
+    join public.members m on lower(m.email) = lower(k.email) and m.role not in ('robot', 'slack')
+    where k.key_hash = encode(sha256(convert_to(p_key, 'UTF8')), 'hex') and k.expires_at > now();
+  if v_id is null then return null; end if;
+  update public.mcp_keys set last_used_at = now() where id = v_id and (last_used_at is null or last_used_at < now() - interval '1 minute');
+  return jsonb_build_object(
+    'me', (select to_jsonb(p) - 'pinned_docs' - 'pins' - 'updated_by' from public.people p where lower(p.email) = lower(v_email) limit 1),
+    'settings', (select coalesce(jsonb_object_agg(s.key, s.value), '{}'::jsonb) from public.settings s),
+    'people', (select coalesce(jsonb_agg(to_jsonb(p) - 'pinned_docs' - 'pins' - 'updated_by' - 'source'), '[]'::jsonb) from public.people p),
+    'teams', (select coalesce(jsonb_agg(to_jsonb(t) - 'updated_by'), '[]'::jsonb) from public.teams t),
+    'goals', (select coalesce(jsonb_agg(to_jsonb(g) - 'updated_by'), '[]'::jsonb) from public.goals g),
+    'milestones', (select coalesce(jsonb_agg(to_jsonb(m) - 'updated_by' - 'source'), '[]'::jsonb) from public.milestones m),
+    'tasks', (select coalesce(jsonb_agg(to_jsonb(t) - 'updated_by' - 'source'), '[]'::jsonb) from public.tasks t),
+    'projects', (select coalesce(jsonb_agg(to_jsonb(j) - 'updated_by' - 'source'), '[]'::jsonb) from public.projects j),
+    'deals', (select coalesce(jsonb_agg(to_jsonb(d) - 'updated_by' - 'source' - 'next_step'), '[]'::jsonb) from public.deals d),
+    'contacts', (select coalesce(jsonb_agg(to_jsonb(c) - 'email' - 'phone' - 'updated_by' - 'source'), '[]'::jsonb) from public.contacts c),
+    'activity', (select coalesce(jsonb_agg(to_jsonb(a) - 'author_email' - 'log_id' - 'updated_by'), '[]'::jsonb)
+      from (select * from public.activity order by created_at desc limit 500) a),
+    'documents', (select coalesce(jsonb_agg(to_jsonb(d) - 'file' - 'thumb' - 'updated_by' - 'source' - 'w' - 'h' - 'top'), '[]'::jsonb)
+      from public.documents d where not d.archive)
+  );
+end;
+$$;
+revoke execute on function public.mcp_open(text) from public;
+grant execute on function public.mcp_open(text) to anon, authenticated;
