@@ -689,3 +689,158 @@ end;
 $$;
 revoke execute on function public.mcp_open(text) from public;
 grant execute on function public.mcp_open(text) to anon, authenticated;
+
+-- ---------------------------------------------------------------- meetings
+-- Meetings on the hub's calendar. A meeting with a time keeps one exact
+-- moment (starts_at, ends_at), so each person sees it on their own clock;
+-- one without a time is an all-day entry on `day`. The whole team reads and
+-- edits them, like tasks. Running this part switches "Add meeting" on.
+create table if not exists public.meetings (
+  id text primary key default gen_random_uuid()::text,
+  title text not null,
+  day date not null,                 -- the day it is on (for a timed meeting, as its organiser saw it)
+  starts_at timestamptz,             -- empty: all day
+  ends_at timestamptz,
+  location text,                     -- where: a room, an address, a city
+  link text,                         -- the call link, if there is one
+  owner_id text,                     -- who set it up
+  people_ids text[] not null default '{}',     -- teammates in it
+  contact_ids text[] not null default '{}',    -- outside contacts in it
+  team_id text,                      -- a team's meeting shows for everyone on that team
+  deal_id text, project_id text,     -- what it is about
+  company_wide boolean not null default false, -- shows on everyone's calendar
+  notes text,
+  source text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  updated_by text
+);
+create index if not exists meetings_day on public.meetings (day);
+
+drop trigger if exists touch on public.meetings;
+create trigger touch before insert or update on public.meetings
+  for each row execute function public.touch_row();
+
+alter table public.meetings enable row level security;
+revoke all on public.meetings from anon;
+grant select, insert, update, delete on public.meetings to authenticated;
+drop policy if exists "team reads" on public.meetings;
+drop policy if exists "team adds" on public.meetings;
+drop policy if exists "team edits" on public.meetings;
+drop policy if exists "team deletes" on public.meetings;
+create policy "team reads" on public.meetings for select to authenticated using ((select public.is_member()));
+create policy "team adds" on public.meetings for insert to authenticated with check ((select public.can_write()));
+create policy "team edits" on public.meetings for update to authenticated using ((select public.can_write())) with check ((select public.can_write()));
+create policy "team deletes" on public.meetings for delete to authenticated using ((select public.can_write()));
+
+do $$
+begin
+  alter publication supabase_realtime add table public.meetings;
+exception when duplicate_object then null;
+end $$;
+
+-- ---------------------------------------------------------------- meetings: who sees and changes what
+-- Replaces the four team-wide rules above. A person sees three calendars:
+-- their own, their team's and the company's. Anyone puts a meeting on their
+-- own; a team's lead on the team's; the company's leads on the company's.
+-- The structure is the one on the hub's Teams tab: teams (lead, members) and
+-- reporting lines (people.reports_to). These functions mirror hub/js/structure.js.
+
+-- The signed-in person's row in people: by the email on their profile, else
+-- by a name that fits the address (initials, first name, first.last and so
+-- on) when exactly one person fits, as the hub itself works it out.
+create or replace function public.my_person_id()
+returns text language sql stable security definer set search_path = '' as $$
+  with me as (select public.my_email() as email),
+  named as (
+    select p.id,
+           lower(split_part(btrim(p.name), ' ', 1)) as f,
+           case when position(' ' in btrim(p.name)) > 0 then lower(regexp_replace(btrim(p.name), '^.*\s', '')) else '' end as l
+    from public.people p
+  ),
+  guess as (
+    select n.id from named n, me
+    where me.email is not null
+      and regexp_replace(split_part(me.email, '@', 1), '[^a-z.]', '', 'g') = any (array_remove(array[
+        nullif(left(n.f, 1) || left(n.l, 1), ''), nullif(n.f, ''), nullif(n.l, ''),
+        case when n.l <> '' then n.f || '.' || n.l end, case when n.l <> '' then n.f || n.l end,
+        case when n.l <> '' then left(n.f, 1) || n.l end, case when n.l <> '' then left(n.f, 1) || '.' || n.l end,
+        case when n.l <> '' then n.f || left(n.l, 1) end, case when n.l <> '' then n.f || '.' || left(n.l, 1) end], null))
+  )
+  select coalesce(
+    (select p.id from public.people p, me where me.email is not null and lower(p.email) = me.email limit 1),
+    (select min(g.id) from guess g having count(*) = 1));
+$$;
+
+-- A team's key is its id on the Teams tab, or 'line:<person id>' for the team
+-- made of a person and the people who report to them.
+create or replace function public.team_lead(p_key text)
+returns text language sql stable security definer set search_path = '' as $$
+  select case when p_key like 'line:%'
+    then (select p.id from public.people p where p.id = substr(p_key, 6)
+            and exists (select 1 from public.people r where r.reports_to = p.id and r.id <> p.id))
+    else (select t.lead_id from public.teams t where t.id = p_key and exists (select 1 from public.people p where p.id = t.lead_id)) end;
+$$;
+create or replace function public.in_team(p_person text, p_key text)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select p_person is not null and p_key is not null and (
+    coalesce(p_person = (select public.team_lead(p_key)), false)
+    or case when p_key like 'line:%'
+      then exists (select 1 from public.people p where p.id = p_person and p.reports_to = substr(p_key, 6))
+      else exists (select 1 from public.people p join public.teams t on t.id = p.team_id where p.id = p_person and t.id = p_key) end);
+$$;
+-- The company's leads report to nobody. Until any reporting line is set,
+-- everyone counts.
+create or replace function public.is_company_lead(p_person text)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select exists (select 1 from public.people p where p.id = p_person
+    and (not exists (select 1 from public.people a join public.people b on b.id = a.reports_to)
+      or p.reports_to is null or not exists (select 1 from public.people b where b.id = p.reports_to)));
+$$;
+
+-- May the signed-in person see this meeting, and may they put it where it is?
+create or replace function public.meeting_visible(p_owner text, p_people text[], p_team text, p_company boolean)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select coalesce(p_company
+    or (p_team is not null and public.in_team((select public.my_person_id()), p_team))
+    or (p_team is null and (p_owner = (select public.my_person_id()) or (select public.my_person_id()) = any (coalesce(p_people, '{}')))), false);
+$$;
+create or replace function public.meeting_placeable(p_owner text, p_team text, p_company boolean)
+returns boolean language sql stable security definer set search_path = '' as $$
+  select coalesce((select public.my_person_id()) is not null and case
+    when p_company then public.is_company_lead((select public.my_person_id()))
+    when p_team is not null then public.team_lead(p_team) = (select public.my_person_id())
+    else p_owner = (select public.my_person_id()) end, false);
+$$;
+revoke execute on function public.my_person_id() from public, anon;
+revoke execute on function public.team_lead(text) from public, anon;
+revoke execute on function public.in_team(text, text) from public, anon;
+revoke execute on function public.is_company_lead(text) from public, anon;
+revoke execute on function public.meeting_visible(text, text[], text, boolean) from public, anon;
+revoke execute on function public.meeting_placeable(text, text, boolean) from public, anon;
+grant execute on function public.my_person_id() to authenticated;
+grant execute on function public.team_lead(text) to authenticated;
+grant execute on function public.in_team(text, text) to authenticated;
+grant execute on function public.is_company_lead(text) to authenticated;
+grant execute on function public.meeting_visible(text, text[], text, boolean) to authenticated;
+grant execute on function public.meeting_placeable(text, text, boolean) to authenticated;
+
+drop policy if exists "team reads" on public.meetings;
+drop policy if exists "team adds" on public.meetings;
+drop policy if exists "team edits" on public.meetings;
+drop policy if exists "team deletes" on public.meetings;
+drop policy if exists "meetings: on my calendars" on public.meetings;
+drop policy if exists "meetings: add where I may" on public.meetings;
+drop policy if exists "meetings: change mine or my calendar's" on public.meetings;
+drop policy if exists "meetings: delete mine or my calendar's" on public.meetings;
+create policy "meetings: on my calendars" on public.meetings for select to authenticated
+  using ((select public.is_member()) and public.meeting_visible(owner_id, people_ids, team_id, company_wide));
+create policy "meetings: add where I may" on public.meetings for insert to authenticated
+  with check ((select public.can_write()) and public.meeting_placeable(owner_id, team_id, company_wide));
+-- Changed by whoever set it up, or by the lead of the calendar it is on; and
+-- it must end up somewhere that person may put it.
+create policy "meetings: change mine or my calendar's" on public.meetings for update to authenticated
+  using ((select public.can_write()) and (owner_id = (select public.my_person_id()) or public.meeting_placeable(owner_id, team_id, company_wide)))
+  with check ((select public.can_write()) and public.meeting_placeable(owner_id, team_id, company_wide));
+create policy "meetings: delete mine or my calendar's" on public.meetings for delete to authenticated
+  using ((select public.can_write()) and (owner_id = (select public.my_person_id()) or public.meeting_placeable(owner_id, team_id, company_wide)));

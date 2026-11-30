@@ -1,0 +1,488 @@
+// Calendar: meetings, tasks with a due date, project due dates and the
+// company's dates, on one calendar. A person sees three: their own, their
+// team's and the company's, as a month, a week or a list. Anyone adds to their
+// own; a team's lead adds to the team's; the company's leads add to the company's. A meeting's time is kept as
+// one exact moment, so each person sees it on their own clock.
+
+import { h, avatar, toast, refresh, openDialog, kv, parseDate, plural } from "../ui.js";
+import { state, byId, create, update, remove, personName } from "../store.js";
+import { openForm } from "../form.js";
+import { fieldsFor } from "../schema.js";
+import { editRecord, openPerson, openContact } from "../detail.js";
+import { workOf, isOn, isSub } from "../work.js";
+import { deviceZone } from "../places.js";
+import { teamsOf, teamByKey, leadsTeam, companyLeads, isCompanyLead } from "../structure.js";
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+const DAYS_LONG = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const KINDS = [["meeting", "Meetings"], ["task", "Tasks"], ["date", "Dates"]];
+
+// ---------- days ----------
+const pad = (n) => String(n).padStart(2, "0");
+const iso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const addDays = (d, n) => new Date(d.getFullYear(), d.getMonth(), d.getDate() + n);
+const monday = (d) => addDays(d, -((d.getDay() + 6) % 7));
+const today = () => iso(new Date());
+const clock = (d) => `${d.getHours()}:${pad(d.getMinutes())}`;
+const mins = (d) => d.getHours() * 60 + d.getMinutes();
+const short = (d) => `${DAYS[(d.getDay() + 6) % 7]} ${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)}`;
+const zoneCity = (tz) => String(tz || "").split("/").pop().replace(/_/g, " ");
+
+// ---------- what this browser remembers: the view, whose calendar, the kinds shown ----------
+const saved = (() => { try { return JSON.parse(localStorage.getItem("calendar") || "{}"); } catch { return {}; } })();
+let view = ["month", "week", "list"].includes(saved.view) ? saved.view : (window.innerWidth < 760 ? "list" : "month");
+let scope = saved.scope || null;            // "mine" | "team:<key>" | "company"; null until chosen
+let hidden = new Set(saved.hidden || []);
+let cursor = new Date();                     // a day inside the month or week on screen
+const keep = () => { try { localStorage.setItem("calendar", JSON.stringify({ view, scope, hidden: [...hidden] })); } catch { /* storage may be blocked */ } };
+
+// Which calendar is showing: the viewer's own, one of their teams', or the
+// company's. It opens on their own; someone the hub can't place sees the company's.
+function who() {
+  const me = state.me.id;
+  const [kind, key] = String(scope || "").split(/:(.*)/s);
+  if (me && kind === "team") { const t = teamsOf(me).find((x) => x.key === key); if (t) return { kind, key, team: t }; }
+  if (kind === "company" || !me) return { kind: "company" };
+  return { kind: "mine" };
+}
+// Which calendar a meeting was put on.
+const placeOf = (m) => (m.company_wide ? "company" : m.team_id ? "team" : "mine");
+const canAddTo = (w) => Boolean(state.me.id && (w.kind === "mine" || (w.kind === "team" && w.team.lead === state.me.id) || (w.kind === "company" && isCompanyLead(state.me.id))));
+// A meeting is changed by whoever set it up, or by the lead of the calendar it is on.
+const canEdit = (m) => { const me = state.me.id; const on = placeOf(m);
+  return Boolean(me && (m.owner_id === me || (on === "company" && isCompanyLead(me)) || (on === "team" && leadsTeam(me, m.team_id)))); };
+// Can the viewer add a meeting to the calendar showing?
+const adding = () => meetingsReady() && canAddTo(who());
+const leadNames = (w) => (w.kind === "team" ? [byId("people", w.team.lead)?.name] : companyLeads().map((p) => p.name)).filter(Boolean);
+
+// ---------- meetings ----------
+export const meetingsReady = () => state.meetingsReady;
+const startOf = (m) => (m.starts_at ? new Date(m.starts_at) : null);
+const endOf = (m) => { const s = startOf(m); const e = m.ends_at ? new Date(m.ends_at) : null; return s && (e && e > s ? e : new Date(s.getTime() + 60 * 60000)); };
+// The day a meeting falls on for this viewer: a timed one by their own clock.
+const dayOf = (m) => (startOf(m) ? iso(startOf(m)) : m.day);
+
+// Is this meeting on a person's own calendar: they are in it, they set it up,
+// it is one of their teams', or it is the company's.
+export function meetingFor(m, personId) {
+  if (!byId("people", personId)) return false;
+  const on = placeOf(m);
+  if (on === "company") return true;
+  if (on === "team") return teamsOf(personId).some((t) => t.key === m.team_id);
+  return m.owner_id === personId || (m.people_ids || []).includes(personId);
+}
+export const meetingsOn = (day, personId) => state.meetings.filter((m) => dayOf(m) === day && (personId ? meetingFor(m, personId) : placeOf(m) === "company"))
+  .sort((a, b) => (a.starts_at || "").localeCompare(b.starts_at || ""));
+
+// ---------- everything on the calendar, in one shape ----------
+function entries() {
+  const w = who();
+  const me = state.me.id;
+  const members = w.kind === "team" ? new Set(w.team.members) : null;
+  // Is something that belongs to these people on the calendar showing?
+  const has = (ids) => (w.kind === "mine" ? ids.includes(me) : w.kind === "team" ? ids.some((id) => members.has(id)) : false);
+  const myTeamKeys = new Set(teamsOf(me).map((t) => t.key));
+  const out = [];
+  for (const m of state.meetings) {
+    const day = dayOf(m);
+    if (!day) continue;
+    const on = placeOf(m);
+    if (!(on === "company" || (w.kind === "mine" && meetingFor(m, me)) || (w.kind === "team" && on === "team" && m.team_id === w.key))) continue;
+    const s = startOf(m);
+    out.push({ key: "m:" + m.id, kind: "meeting", day, title: m.title, rec: m, start: s, end: endOf(m), sort: s ? pad(s.getHours()) + pad(s.getMinutes()) : "0000", fixed: !canEdit(m),
+      open: () => openMeeting(m.id), move: (to) => moveMeeting(m, to) });
+  }
+  for (const t of state.tasks) {
+    const work = workOf(t);
+    const dated = Boolean(parseDate(t.due));
+    if (!dated && (t.status === "done" || isSub(t))) continue;
+    // A task with no owner follows its project to whoever is on it. The
+    // company's calendar carries only the tasks marked company-wide.
+    const on = w.kind === "company" ? Boolean(t.company_wide)
+      : t.owner_id ? has([t.owner_id])
+      : (w.kind === "team" && t.team_id === w.key) || Boolean(work && has([work.rec.owner_id, ...(work.rec.people_ids || [])].filter(Boolean)));
+    if (!on) continue;
+    out.push({ key: "t:" + t.id, kind: "task", day: dated ? t.due.slice(0, 10) : "", title: t.title, rec: t, done: t.status === "done", sort: "9", sub: work?.name || "", work,
+      open: () => (work ? (location.hash = `work/${work.kind}:${work.id}`) : editRecord("tasks", t)),
+      move: (to) => moveDue("tasks", t, "due", to) });
+  }
+  for (const p of state.projects) {
+    if (!parseDate(p.due) || p.status === "done" || !has([p.owner_id, ...(p.people_ids || [])].filter(Boolean))) continue;
+    out.push({ key: "p:" + p.id, kind: "date", flag: "due", day: p.due.slice(0, 10), title: p.name + " due", rec: p, sort: "8",
+      open: () => { location.hash = `work/project:${p.id}`; }, move: (to) => moveDue("projects", p, "due", to) });
+  }
+  for (const m of state.milestones) {
+    if (!parseDate(m.date) || (m.team_id && !((w.kind === "team" && m.team_id === w.key) || (w.kind === "mine" && myTeamKeys.has(m.team_id))))) continue;
+    out.push({ key: "d:" + m.id, kind: "date", flag: m.kind === "external" ? "outside" : "ours", day: m.date.slice(0, 10), title: m.title, rec: m, done: m.status === "done", sort: "7",
+      open: () => editRecord("milestones", m), move: (to) => moveDue("milestones", m, "date", to, { date_label: null }) });
+  }
+  return out.filter((e) => !hidden.has(e.kind)).sort((a, b) => a.day.localeCompare(b.day) || a.sort.localeCompare(b.sort) || a.title.localeCompare(b.title));
+}
+const byDay = (list) => { const map = new Map(); for (const e of list) if (e.day) (map.get(e.day) || map.set(e.day, []).get(e.day)).push(e); return map; };
+
+// ---------- moving things to another day, with a way back ----------
+function moveDue(table, rec, field, to, extra = {}) {
+  const before = { [field]: rec[field] ?? null, ...Object.fromEntries(Object.keys(extra).map((k) => [k, rec[k] ?? null])) };
+  update(table, rec.id, { [field]: to, ...extra });
+  toast(to ? `${before[field] ? "Moved to" : "Due"} ${short(parseDate(to))}.` : "Date taken off.", ["Undo", () => update(table, rec.id, before)]);
+}
+function moveMeeting(m, to) {
+  const before = { day: m.day, starts_at: m.starts_at || null, ends_at: m.ends_at || null };
+  const s = startOf(m);
+  const d = parseDate(to);
+  let patch = { day: to };
+  if (s) {
+    const ns = new Date(d.getFullYear(), d.getMonth(), d.getDate(), s.getHours(), s.getMinutes());
+    patch = { day: to, starts_at: ns.toISOString(), ends_at: new Date(ns.getTime() + (endOf(m) - s)).toISOString() };
+  }
+  update("meetings", m.id, patch);
+  toast(`${m.title} moved to ${short(d)}.`, ["Undo", () => update("meetings", m.id, before)]);
+}
+let dragged = null;
+const draggable = (e) => (e.fixed ? {} : { draggable: "true", ondragstart: (ev) => { dragged = e; ev.dataTransfer.effectAllowed = "move"; ev.dataTransfer.setData("text/plain", e.title); },
+  ondragend: () => { dragged = null; document.querySelectorAll(".cal--over").forEach((el) => el.classList.remove("cal--over")); } });
+const dropDay = (day) => ({
+  ondragover: (ev) => { if (dragged && (day || dragged.kind === "task")) { ev.preventDefault(); ev.currentTarget.classList.add("cal--over"); } },
+  ondragleave: (ev) => { if (!ev.currentTarget.contains(ev.relatedTarget)) ev.currentTarget.classList.remove("cal--over"); },
+  ondrop: (ev) => { ev.preventDefault(); ev.currentTarget.classList.remove("cal--over"); const e = dragged; dragged = null; if (e && e.day !== day && (day || e.kind === "task")) e.move(day || null); },
+});
+
+// ---------- add / edit a meeting ----------
+// The form asks for a day and, if it has one, a start and an end on the
+// person's own clock. Those become one exact moment.
+function fromForm(v) {
+  const { date, from, to, belongs, on, ...rest } = v;
+  const d = parseDate(date);
+  const at = (hhmm) => { const [hh, mm] = hhmm.split(":").map(Number); return new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm); };
+  const s = from ? at(from) : null;
+  let e = s && to ? at(to) : null;
+  if (s && e && e <= s) e = addDays(e, 1);   // ends after midnight
+  const [kind, id] = String(belongs || "").split(/:(.*)/s);
+  return { ...rest, company_wide: on === "company", team_id: on === "company" || on === "mine" ? null : on, day: date, starts_at: s ? s.toISOString() : null, ends_at: s ? (e || new Date(s.getTime() + 60 * 60000)).toISOString() : null,
+    deal_id: kind === "deal" ? id : null, project_id: kind === "project" ? id : null };
+}
+export function editMeeting(meeting, defaults = {}) {
+  if (!meetingsReady()) { toast("Meetings switch on once the database has their table."); return; }
+  if (meeting ? !canEdit(meeting) : !state.me.id) { toast(meeting ? "Only whoever set this up, or that calendar's lead, can change it." : "The hub doesn't know who you are yet. Pick yourself on Home first."); return; }
+  const me = state.me.id;
+  // The calendars this person may put a meeting on.
+  const calendars = [{ value: "mine", label: "My calendar" },
+    ...teamsOf(me).filter((t) => t.lead === me).map((t) => ({ value: t.key, label: `${t.name} (everyone on the team sees it)` })),
+    ...(isCompanyLead(me) ? [{ value: "company", label: "Company (everyone sees it)" }] : [])];
+  const w = who();
+  const here = canAddTo(w) ? (w.kind === "team" ? w.key : w.kind) : "mine";
+  const at = meeting ? (placeOf(meeting) === "team" ? meeting.team_id : placeOf(meeting)) : defaults.on || here;
+  // A meeting already on a calendar this person doesn't lead keeps its place.
+  if (!calendars.some((c) => c.value === at)) calendars.push({ value: at, label: at === "company" ? "Company" : teamByKey(at)?.name || "Team" });
+  const base = meeting || { people_ids: at === "mine" && me ? [me] : [], contact_ids: [], ...defaults };
+  const s = startOf(base), e = s && endOf(base);
+  const record = { ...base, on: at, calendars, date: base.date || (meeting ? dayOf(base) : base.day) || today(), from: base.from || (s ? `${pad(s.getHours())}:${pad(s.getMinutes())}` : ""),
+    to: base.to || (e ? `${pad(e.getHours())}:${pad(e.getMinutes())}` : ""), belongs: base.deal_id ? "deal:" + base.deal_id : base.project_id ? "project:" + base.project_id : "" };
+  openForm({
+    title: meeting ? "Edit meeting" : "Add meeting",
+    fields: fieldsFor("meetings", record),
+    record,
+    saveLabel: meeting ? "Save" : "Add meeting",
+    onSave: async (raw) => {
+      const values = fromForm(raw);
+      if (meeting) return update("meetings", meeting.id, values);
+      const row = await create("meetings", { owner_id: me, ...values });
+      // Show the calendar it went on, at its day.
+      if (row) { scope = row.company_wide ? "company" : row.team_id ? "team:" + row.team_id : "mine"; keep(); cursor = parseDate(dayOf(row)); refresh(); }
+      return row;
+    },
+    onDelete: meeting ? async () => {
+      const copy = { ...meeting };
+      await remove("meetings", meeting.id);
+      toast("Meeting deleted.", ["Undo", () => create("meetings", copy)]);
+    } : null,
+  });
+}
+
+// When a meeting is, in words: "Tue 1 Dec · 9:30–10:15", or "all day".
+function whenText(m) {
+  const s = startOf(m);
+  if (!s) return `${short(parseDate(m.day))} · all day`;
+  return `${short(s)} · ${clock(s)}–${clock(endOf(m))}`;
+}
+// The same moment on a teammate's clock, where the hub knows their time zone
+// and it differs from this device's.
+function theirTime(m, p) {
+  const s = startOf(m);
+  if (!s || !p.tz || p.tz === deviceZone()) return "";
+  try { return `${new Intl.DateTimeFormat("en-GB", { timeZone: p.tz, hour: "numeric", minute: "2-digit" }).format(s)} in ${zoneCity(p.tz)}`; } catch { return ""; }
+}
+const safeLink = (url) => (/^https:\/\//i.test(String(url || "")) ? url : null);
+const isTeams = (url) => /^https:\/\/([a-z0-9-]+\.)*teams\.(microsoft|live)\.com\//i.test(String(url || ""));
+// The button that opens a meeting's call, wherever the meeting shows.
+const joinBtn = (m, cls = "cal-join", long = false) => {
+  const link = safeLink(m.link);
+  return link && h("a", { class: cls, href: link, target: "_blank", rel: "noopener noreferrer", title: isTeams(link) ? "Open the meeting in Microsoft Teams" : "Open the call",
+    onclick: (ev) => ev.stopPropagation() }, long && isTeams(link) ? "Join on Teams" : "Join");
+};
+
+export function openMeeting(id) {
+  const m = byId("meetings", id);
+  if (!m) return;
+  const people = (m.people_ids || []).map((x) => byId("people", x)).filter(Boolean);
+  const outside = (m.contact_ids || []).map((x) => byId("contacts", x)).filter(Boolean);
+  const work = workOf(m);
+  const link = safeLink(m.link);
+  let close = () => {};
+  const go = (fn) => () => { close(); fn(); };
+  close = openDialog({
+    title: m.title,
+    body: h("div", { class: "block" }, kv([
+      ["When", h("div", null, h("b", null, whenText(m)), startOf(m) && h("div", { class: "muted small" }, `Your time (${zoneCity(deviceZone()) || "this device"})`))],
+      ["Where", m.location],
+      [isTeams(link) ? "Teams" : "Link", link && h("div", { class: "mt-link" },
+        h("a", { class: "link", href: link, target: "_blank", rel: "noopener noreferrer" }, isTeams(link) ? "Join on Microsoft Teams" : "Join the call"),
+        h("button", { class: "btn btn--small", type: "button", onclick: () => navigator.clipboard.writeText(link).then(() => toast("Link copied."), () => toast("The link couldn't be copied.")) }, "Copy link"))],
+      ["Calendar", placeOf(m) === "company" ? "Company" : placeOf(m) === "team" ? teamByKey(m.team_id)?.name || "Team" : m.owner_id === state.me.id ? "Mine" : `${personName(m.owner_id) || "A teammate"}'s`],
+      ["Who", people.length > 0 && h("div", { class: "mt-who" },
+        people.map((p) => h("button", { class: "mt-person", type: "button", onclick: go(() => openPerson(p.id)) },
+          avatar(p.name, "s"), h("span", null, p.name), theirTime(m, p) && h("span", { class: "muted small" }, theirTime(m, p)))))],
+      ["With", outside.length > 0 && h("div", { class: "mt-who" }, outside.map((c) => h("button", { class: "mt-person", type: "button", onclick: go(() => openContact(c.id)) },
+        h("span", null, c.name), c.organisation && c.organisation !== c.name && h("span", { class: "muted small" }, c.organisation))))],
+      ["Project", work && h("a", { class: "link", href: `#work/${work.kind}:${work.id}`, onclick: () => close() }, work.name)],
+      ["Set up by", personName(m.owner_id)],
+      ["Notes", m.notes && h("div", { class: "prose" }, m.notes)],
+    ])),
+    foot: [h("div", { class: "actions" }), h("div", { class: "actions" },
+      canEdit(m) && h("button", { class: "btn", type: "button", onclick: go(() => editMeeting(m)) }, "Edit"),
+      joinBtn(m, "btn btn--primary", true))],
+  });
+}
+
+// ---------- pieces ----------
+const faces = (m, max = 3) => {
+  const people = (m.people_ids || []).map((x) => byId("people", x)).filter(Boolean);
+  if (!people.length) return null;
+  return h("span", { class: "cal-faces" }, people.slice(0, max).map((p) => avatar(p.name, "s")), people.length > max && h("span", { class: "cal-faces__more num" }, "+" + (people.length - max)));
+};
+const mark = (e) => h("span", { class: `cal-mark cal-mark--${e.kind}` + (e.flag ? ` cal-mark--${e.flag}` : "") + (e.done ? " cal-mark--done" : ""), "aria-hidden": "true" });
+const kindWord = (e) => (e.kind === "meeting" ? "Meeting" : e.kind === "task" ? "Task" : e.flag === "due" ? "Project due" : "Date");
+
+// One line in a month cell.
+function chip(e) {
+  const timed = e.kind === "meeting" && e.start;
+  return h("button", { class: `cal-chip cal-chip--${e.kind}` + (timed ? "" : " cal-chip--block") + (e.done ? " cal-chip--done" : ""), type: "button",
+    title: `${kindWord(e)}: ${e.title}`, onclick: (ev) => { ev.stopPropagation(); e.open(); }, ...draggable(e) },
+    mark(e), timed && h("span", { class: "cal-chip__time num" }, clock(e.start)), h("span", { class: "cal-chip__title" }, e.title));
+}
+// One row in a list (the List view and "Up next").
+function line(e) {
+  const m = e.kind === "meeting" ? e.rec : null;
+  return h("div", { class: "cal-line" + (e.done ? " cal-line--done" : "") },
+    h("button", { class: "cal-line__btn", type: "button", onclick: e.open },
+      h("span", { class: "cal-line__time num" }, e.kind === "meeting" ? (e.start ? clock(e.start) : "All day") : ""),
+      mark(e),
+      h("span", { class: "cal-line__main" },
+        h("span", { class: "cal-line__title" }, e.title),
+        h("span", { class: "cal-line__sub" }, m ? [e.start && `until ${clock(e.end)}`, m.location].filter(Boolean).join(" · ") : e.sub || kindWord(e))),
+      m && faces(m)),
+    m && joinBtn(m));
+}
+
+// ---------- month ----------
+const MAX_CHIPS = 3;
+function monthView(map) {
+  const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  const start = monday(first);
+  const weeks = Math.ceil(((first.getDay() + 6) % 7 + new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0).getDate()) / 7);
+  const now = today();
+  const cells = [];
+  for (let i = 0; i < weeks * 7; i++) {
+    const d = addDays(start, i);
+    const day = iso(d);
+    const list = map.get(day) || [];
+    const shown = list.length > MAX_CHIPS ? list.slice(0, MAX_CHIPS - 1) : list;
+    cells.push(h("div", { class: "cal-cell" + (adding() ? "" : " cal-cell--fixed") + (d.getMonth() !== cursor.getMonth() ? " cal-cell--out" : "") + (day === now ? " cal-cell--today" : "") + (i % 7 > 4 ? " cal-cell--rest" : ""),
+      role: "gridcell", "aria-label": `${DAYS_LONG[i % 7]} ${d.getDate()} ${MONTHS[d.getMonth()]}, ${plural(list.length, "entry", "entries")}`,
+      onclick: adding() ? () => editMeeting(null, { day }) : null, ...dropDay(day) },
+      h("div", { class: "cal-cell__head" },
+        h("button", { class: "cal-cell__n num", type: "button", title: "Open this week", onclick: (ev) => { ev.stopPropagation(); cursor = d; view = "week"; keep(); refresh(); } }, d.getDate() === 1 ? `${d.getDate()} ${MONTHS[d.getMonth()].slice(0, 3)}` : d.getDate()),
+        adding() && h("span", { class: "cal-cell__add", "aria-hidden": "true" }, "+")),
+      shown.map(chip),
+      list.length > shown.length && h("button", { class: "cal-more", type: "button", onclick: (ev) => { ev.stopPropagation(); cursor = d; view = "week"; keep(); refresh(); } }, `+${list.length - shown.length} more`)));
+  }
+  return h("div", { class: "cal-month", role: "grid", "aria-label": `${MONTHS[cursor.getMonth()]} ${cursor.getFullYear()}` },
+    h("div", { class: "cal-dow", role: "row" }, DAYS.map((d) => h("span", { role: "columnheader" }, d))),
+    h("div", { class: "cal-grid cal-grid--" + weeks }, cells));
+}
+
+// ---------- week ----------
+const HOUR = 52;   // pixels per hour
+// Meetings that overlap share the column side by side.
+function lanes(list) {
+  const sorted = [...list].sort((a, b) => a.start - b.start || b.end - a.end);
+  const out = [];
+  let group = [], groupEnd = 0;
+  const flush = () => { const n = Math.max(1, ...group.map((g) => g.lane + 1)); for (const g of group) out.push({ ...g, of: n }); group = []; };
+  for (const e of sorted) {
+    if (group.length && e.start >= groupEnd) flush();
+    const taken = new Set(group.filter((g) => g.e.end > e.start).map((g) => g.lane));
+    let lane = 0;
+    while (taken.has(lane)) lane++;
+    group.push({ e, lane });
+    groupEnd = Math.max(groupEnd, +e.end);
+  }
+  flush();
+  return out;
+}
+function weekView(map) {
+  const start = monday(cursor);
+  const days = Array.from({ length: 7 }, (_, i) => addDays(start, i));
+  const now = new Date();
+  const timed = (day) => (map.get(day) || []).filter((e) => e.kind === "meeting" && e.start);
+  const loose = (day) => (map.get(day) || []).filter((e) => !(e.kind === "meeting" && e.start));
+  // The hours shown: the working day, stretched to fit anything earlier or later.
+  const all = days.flatMap((d) => timed(iso(d)));
+  const from = Math.min(8, ...all.map((e) => e.start.getHours()));
+  const to = Math.max(19, ...all.map((e) => (iso(e.end) !== e.day ? 24 : e.end.getHours() + (e.end.getMinutes() ? 1 : 0))));
+  const hours = Array.from({ length: to - from }, (_, i) => from + i);
+  const top = (minutes) => ((minutes - from * 60) / 60) * HOUR;
+
+  const head = h("div", { class: "cal-week__head" }, h("span", null),
+    days.map((d, i) => h("div", { class: "cal-wday" + (iso(d) === iso(now) ? " cal-wday--today" : "") }, h("span", { class: "cal-wday__name" }, DAYS[i]), h("span", { class: "cal-wday__n num" }, d.getDate()))));
+  const allday = h("div", { class: "cal-week__all" }, h("span", { class: "cal-week__label" }, days.some((d) => loose(iso(d)).length) ? "All day" : ""),
+    days.map((d) => h("div", { class: "cal-allcell", ...dropDay(iso(d)) }, loose(iso(d)).map(chip))));
+  const cols = days.map((d, i) => {
+    const day = iso(d);
+    const col = h("div", { class: "cal-col" + (adding() ? "" : " cal-col--fixed") + (i > 4 ? " cal-col--rest" : "") + (day === iso(now) ? " cal-col--today" : ""), style: `height:${hours.length * HOUR}px`, ...dropDay(day),
+      // Pressing an empty time starts a meeting there, to the nearest half hour.
+      onclick: (ev) => {
+        if (ev.target !== col || !adding()) return;
+        const m = Math.floor(((ev.offsetY / HOUR) * 60 + from * 60) / 30) * 30;
+        editMeeting(null, { day, from: `${pad(Math.floor(m / 60))}:${pad(m % 60)}`, to: `${pad(Math.floor((m + 60) / 60) % 24)}:${pad(m % 60)}` });
+      } },
+      lanes(timed(day)).map(({ e, lane, of }) => {
+        const a = top(mins(e.start));
+        const b = iso(e.end) !== e.day ? hours.length * HOUR : top(mins(e.end));
+        const tall = b - a >= 36;
+        return h("button", { class: "cal-ev" + (tall ? "" : " cal-ev--short"), type: "button", title: `${e.title} · ${clock(e.start)}–${clock(e.end)}`,
+          style: `top:${a}px;height:${Math.max(22, b - a - 2)}px;left:calc(${(lane / of) * 100}% + 2px);width:calc(${100 / of}% - 5px)`,
+          onclick: (ev) => { ev.stopPropagation(); e.open(); }, ...draggable(e) },
+          h("span", { class: "cal-ev__title" }, e.title),
+          h("span", { class: "cal-ev__meta num" }, [`${clock(e.start)}–${clock(e.end)}`, tall && e.rec.location].filter(Boolean).join(" · ")),
+          b - a >= 78 && h("span", { class: "cal-ev__foot" }, faces(e.rec, 4), joinBtn(e.rec)));
+      }),
+      day === iso(now) && mins(now) >= from * 60 && mins(now) <= to * 60 && h("span", { class: "cal-now", style: `top:${top(mins(now))}px`, "aria-hidden": "true" }));
+    return col;
+  });
+  return h("div", { class: "cal-week" }, head, allday,
+    h("div", { class: "cal-week__body" },
+      h("div", { class: "cal-hours", style: `height:${hours.length * HOUR}px` }, hours.map((hr) => h("span", { class: "num", style: `top:${(hr - from) * HOUR}px` }, `${hr}:00`))),
+      cols));
+}
+
+// ---------- list ----------
+function dayLabel(day) {
+  const d = parseDate(day);
+  const diff = Math.round((d - parseDate(today())) / 864e5);
+  return h("div", { class: "cal-day__head" }, h("b", null, diff === 0 ? "Today" : diff === 1 ? "Tomorrow" : DAYS_LONG[(d.getDay() + 6) % 7]),
+    h("span", { class: "muted" }, `${d.getDate()} ${MONTHS[d.getMonth()]}`));
+}
+function listView(map) {
+  const first = new Date(cursor.getFullYear(), cursor.getMonth(), 1);
+  const from = iso(first), to = iso(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0));
+  const days = [...map.keys()].filter((d) => d >= from && d <= to).sort();
+  if (!days.length) return h("div", { class: "cal-none" }, h("b", null, `Nothing in ${MONTHS[cursor.getMonth()]}.`),
+    adding() && h("button", { class: "btn btn--small", type: "button", onclick: () => editMeeting(null, { day: iso(first) < today() && today() <= to ? today() : iso(first) }) }, "Add meeting"));
+  return h("div", { class: "cal-list" }, days.map((d) => h("section", { class: "cal-day" + (d === today() ? " cal-day--today" : "") }, dayLabel(d), h("div", { class: "cal-lines" }, map.get(d).map(line)))));
+}
+
+// ---------- up next: the coming meetings on this calendar ----------
+function upNext(list) {
+  const now = new Date();
+  const next = list.filter((e) => e.kind === "meeting" && (e.start ? e.end > now : e.day >= today())).slice(0, 5);
+  if (!next.length) return null;
+  const groups = byDay(next);
+  return h("section", { class: "cal-rail__sec", "aria-label": "Up next" },
+    h("h2", { class: "eyebrow" }, "Up next"),
+    [...groups.keys()].map((d) => h("section", { class: "cal-day" }, dayLabel(d), h("div", { class: "cal-lines" }, groups.get(d).map(line)))));
+}
+
+// ---------- no date yet: open tasks from Projects & Tasks, waiting for a day ----------
+// Each drags onto a day (or takes a date typed on its row). A task dragged
+// back here loses its date.
+let trayAll = false;
+const TRAY = 6;
+function tray(list) {
+  const waiting = list.filter((e) => e.kind === "task" && !e.day)
+    .sort((a, b) => (a.sub || "~").localeCompare(b.sub || "~") || a.title.localeCompare(b.title));
+  const anyDated = list.some((e) => e.kind === "task" && e.day);
+  if (!waiting.length && !anyDated) return null;
+  const shown = trayAll ? waiting : waiting.slice(0, TRAY);
+  const row = (e) => {
+    const date = h("input", { class: "cal-setdate", type: "date", "aria-label": `Due date for ${e.title}` });
+    date.addEventListener("change", () => { if (date.value) e.move(date.value); });
+    return h("div", { class: "cal-wait", ...draggable(e) },
+      h("span", { class: "cal-wait__grip", "aria-hidden": "true" }, "⠿"),
+      h("button", { class: "cal-wait__main", type: "button", onclick: e.open },
+        h("span", { class: "cal-line__title" }, e.title),
+        h("span", { class: "cal-line__sub" }, [e.sub || "No project", personName(e.rec.owner_id)].filter(Boolean).join(" · "))),
+      date);
+  };
+  return h("section", { class: "cal-rail__sec cal-tray", "aria-label": "Tasks with no date", ...dropDay("") },
+    h("h2", { class: "eyebrow" }, waiting.length ? `No date yet · ${waiting.length}` : "No date yet"),
+    waiting.length
+      ? [h("div", { class: "muted small" }, "Drag a task onto a day."), h("div", { class: "cal-waits" }, shown.map(row)),
+        waiting.length > TRAY && h("button", { class: "cal-more", type: "button", onclick: () => { trayAll = !trayAll; refresh(); } }, trayAll ? "Show fewer" : `+${waiting.length - TRAY} more`)]
+      : h("div", { class: "muted small" }, "Every task has a date. Drag one here to take its date off."));
+}
+
+// ---------- the bar: whose calendar, and what shows ----------
+function scopeRow() {
+  const w = who();
+  const set = (s) => () => { scope = s; keep(); refresh(); };
+  const pill = (label, s, on, face) => h("button", { class: "cal-who" + (face ? " cal-who--face" : ""), type: "button", "aria-pressed": String(on), onclick: set(s) }, face, label);
+  const me = byId("people", state.me.id);
+  return h("div", { class: "cal-bar" },
+    h("div", { class: "cal-whos", role: "group", "aria-label": "Which calendar" },
+      me && pill("Mine", "mine", w.kind === "mine", avatar(me.name, "s")),
+      me && teamsOf(me.id).map((t) => pill(t.name, "team:" + t.key, w.kind === "team" && w.key === t.key)),
+      pill("Company", "company", w.kind === "company")),
+    h("div", { class: "cal-kinds", role: "group", "aria-label": "Show" }, KINDS.map(([k, label]) =>
+      h("button", { class: "cal-kind", type: "button", "aria-pressed": String(!hidden.has(k)),
+        onclick: () => { hidden.has(k) ? hidden.delete(k) : hidden.add(k); keep(); refresh(); } },
+        h("span", { class: `cal-mark cal-mark--${k}`, "aria-hidden": "true" }), label))));
+}
+
+function title() {
+  if (view !== "week") return [h("b", null, MONTHS[cursor.getMonth()]), " ", cursor.getFullYear()];
+  const a = monday(cursor), b = addDays(a, 6);
+  const same = a.getMonth() === b.getMonth();
+  return [h("b", null, same ? `${a.getDate()}–${b.getDate()} ${MONTHS[a.getMonth()]}` : `${a.getDate()} ${MONTHS[a.getMonth()].slice(0, 3)} – ${b.getDate()} ${MONTHS[b.getMonth()].slice(0, 3)}`), " ", b.getFullYear()];
+}
+function step(n) {
+  cursor = view === "week" ? addDays(cursor, 7 * n) : new Date(cursor.getFullYear(), cursor.getMonth() + n, 1);
+  refresh();
+}
+
+export function render() {
+  const list = entries();
+  const map = byDay(list);
+  const parts = [upNext(list), tray(list)].filter(Boolean);
+  const rail = parts.length > 0 && h("aside", { class: "cal-rail" }, parts);
+  const seg = (id, label) => h("button", { type: "button", "aria-pressed": String(view === id), onclick: () => { view = id; keep(); refresh(); } }, label);
+  return h("main", { class: "page page--cal" },
+    h("div", { class: "cal-head" },
+      h("h1", { class: "cal-title" }, title()),
+      h("div", { class: "cal-nav" },
+        h("button", { class: "cal-arrow", type: "button", "aria-label": view === "week" ? "Previous week" : "Previous month", onclick: () => step(-1) }, "‹"),
+        h("button", { class: "btn btn--small", type: "button", onclick: () => { cursor = new Date(); refresh(); } }, "Today"),
+        h("button", { class: "cal-arrow", type: "button", "aria-label": view === "week" ? "Next week" : "Next month", onclick: () => step(1) }, "›")),
+      h("div", { class: "cal-head__end" },
+        h("div", { class: "seg", role: "group", "aria-label": "View" }, seg("month", "Month"), seg("week", "Week"), seg("list", "List")),
+        adding() && h("button", { class: "btn btn--primary", type: "button", onclick: () => editMeeting(null, { day: today() }) }, "Add meeting"))),
+    scopeRow(),
+    !meetingsReady() && h("div", { class: "muted small" }, "Tasks and dates are shown. Meetings switch on once the database has their table."),
+    meetingsReady() && !adding() && (() => { const w = who(); const names = leadNames(w);
+      return h("div", { class: "muted small" }, !state.me.id ? "Pick yourself on Home to see your own calendar and add meetings."
+        : names.length ? `${names.join(", ")} ${names.length === 1 ? "adds" : "add"} meetings to ${w.kind === "team" ? "this team's" : "the company"} calendar. Yours go on Mine.` : "This calendar has no lead yet. Yours go on Mine."); })(),
+    h("div", { class: "cal-body" + (rail ? " cal-body--rail" : "") },
+      h("div", { class: "cal-main" }, view === "month" ? monthView(map) : view === "week" ? weekView(map) : listView(map)),
+      rail));
+}

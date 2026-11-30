@@ -2,7 +2,7 @@
 // the fields its edit form shows.
 
 import { state, sortByName } from "./store.js";
-import { countryList } from "./places.js";
+import { countryList, deviceZone } from "./places.js";
 
 export const STAGES = [
   { value: "lead", label: "Lead" },
@@ -31,7 +31,7 @@ export const projectStatusLabel = (v) => PROJECT_STATUS.find((s) => s.value === 
 export const TASK_STATUS = [{ value: "todo", label: "To do" }, { value: "doing", label: "In progress" }, { value: "done", label: "Done" }];
 export const SOURCES = ["Slack", "Email", "Granola"];
 
-export const NOUN = { people: "person", teams: "team", goals: "target", milestones: "milestone", tasks: "task", projects: "project", deals: "project", contacts: "contact" };
+export const NOUN = { people: "person", teams: "team", goals: "target", milestones: "milestone", tasks: "task", meetings: "meeting", projects: "project", deals: "project", contacts: "contact" };
 
 const people = () => sortByName(state.people).map((p) => ({ value: p.id, label: p.name }));
 // People under the team they are in, for pickers that open team by team.
@@ -93,6 +93,21 @@ export function fieldsFor(table, record = {}) {
           .sort((a, b) => a.label.localeCompare(b.label)) },
       { key: "team_id", label: "Team", type: "select", options: teams(), blank: "No team" },
       { key: "company_wide", type: "checkbox", label: "Company-wide", checkLabel: "Show on Home as a company-wide to-do" },
+    ];
+    case "meetings": return [
+      { key: "title", label: "Meeting", required: true, wide: true, placeholder: "What it's about" },
+      { key: "on", label: "Put it on", type: "select", required: true, wide: true, options: record.calendars || [{ value: "mine", label: "My calendar" }] },
+      { key: "date", label: "Day", type: "date", required: true },
+      { key: "location", label: "Where", placeholder: "A room, an address or a city" },
+      { key: "from", label: "Starts", type: "time", hint: "Leave empty for all day." },
+      { key: "to", label: "Ends", type: "time", hint: `Your time (${deviceZone().split("/").pop().replace(/_/g, " ") || "this device"}). Teammates see it in theirs.` },
+      { key: "link", label: "Teams link", type: "url", wide: true, placeholder: "https://teams.microsoft.com/…", hint: "Paste the meeting's join link from Teams or Outlook (Copy join link). Any other call link works too." },
+      { key: "people_ids", label: "Who's in it (team)", type: "multi", options: people(), groups: peopleByTeam(), none: "Add people on the Teams tab first." },
+      { key: "contact_ids", label: "Who's in it (outside)", type: "multi", options: contacts(), none: "Add contacts in the CRM first." },
+      { key: "belongs", label: "About", type: "select", blank: "No project",
+        options: [...deals().map((o) => ({ value: "deal:" + o.value, label: o.label })), ...projects().map((o) => ({ value: "project:" + o.value, label: o.label }))]
+          .sort((a, b) => a.label.localeCompare(b.label)) },
+      { key: "notes", label: "Notes", type: "textarea", placeholder: "Agenda, or what to bring" },
     ];
     case "projects": return [
       { key: "name", label: "Project", required: true, wide: true },

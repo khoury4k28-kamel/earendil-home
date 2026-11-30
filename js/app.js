@@ -1,7 +1,7 @@
 // Starts the hub: decides between local preview and the live database, handles
 // sign-in, draws the sidebar, and shows the section for the address.
 
-import { h, setRerender, paintDrawer, closeDrawer, openDialog, avatar } from "./ui.js";
+import { h, setRerender, paintDrawer, closeDrawer, openDialog, avatar, todayISO } from "./ui.js";
 import { openPerson } from "./detail.js";
 import { openPalette } from "./palette.js";
 import { syncSticky } from "./sticky.js";
@@ -14,6 +14,7 @@ import { simulateSlack } from "./slack.js";
 import * as home from "./views/home.js";
 import * as teams from "./views/teams.js";
 import * as worktab from "./views/worktab.js";
+import * as calendar from "./views/calendar.js";
 import * as deals from "./views/deals.js";
 import * as crm from "./views/crm.js";
 import * as docs from "./views/docs.js";
@@ -24,6 +25,7 @@ import * as log from "./views/log.js";
 const TABS = [
   { id: "home", label: "Home", view: home },
   { id: "work", label: "Projects & Tasks", view: worktab, count: () => state.tasks.filter((t) => t.status !== "done").length },
+  { id: "calendar", label: "Calendar", view: calendar, count: () => calendar.meetingsOn(todayISO(), state.me.id).length || null },
   { id: "teams", label: "Teams", view: teams, count: () => state.people.length },
   { id: "crm", label: "CRM", view: crm, count: () => state.contacts.length + state.people.length },
   { id: "deals", label: "Project Tracker", view: deals, count: () => state.deals.filter(isOpenDeal).length },
@@ -55,7 +57,7 @@ function shell(tab, sub) {
         h("span", { class: "brand__name" }, h("b", null, "Earendil"), " Home")),
       h("nav", { class: "tabs-wrap", "aria-label": "Sections" }, h("div", { class: "tabs" }, tabs().map((t) =>
         h("a", { class: "tab", href: "#" + t.id, "aria-current": t === tab ? "page" : null },
-          h("span", null, t.label), t.count && h("span", { class: "tab__n num" }, t.count()))))),
+          h("span", null, t.label), t.count && t.count() != null && h("span", { class: "tab__n num" }, t.count()))))),
       h("div", { class: "side__foot" },
         state.mode === "preview" && h("div", { class: "side__preview" },
           viewAsPicker(),
@@ -114,7 +116,7 @@ function viewAsPicker() {
 
 // Preview has no Slack, so a message can be typed in to try the feed.
 const palette = () => ready && openPalette([["About Earendil", home.openAbout]],
-  [...(logReady() ? [["Log my day", openLog]] : []), ["Connect an AI tool", openConnect], ...(state.mode === "preview" ? [["Try a Slack message (preview)", simulateSlack]] : [])]);
+  [...(calendar.meetingsReady() ? [["New meeting", () => calendar.editMeeting(null)]] : []), ...(logReady() ? [["Log my day", openLog]] : []), ["Connect an AI tool", openConnect], ...(state.mode === "preview" ? [["Try a Slack message (preview)", simulateSlack]] : [])]);
 
 function render() {
   if (!ready) return;

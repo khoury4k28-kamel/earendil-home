@@ -16,6 +16,7 @@ export const state = {
   fileUrls: {},                                                // storage path -> an address the browser can open
   files: { on: false, connected: false, error: null },         // document files kept in Microsoft 365: switched on? connected in this tab?
   online: [],                                                  // teammates with the hub open now: { email, active }
+  meetings: [], meetingsReady: false,                          // meetings on the calendar, and whether the database can hold them
   logs: [], logsReady: false,                                  // the viewer's own log entries, and whether the database can hold them
   slack_suggestions: [], slackReady: false,                    // updates Slack messages imply, waiting for a person's yes or no
   radar: null, radarBase: "",                                  // { updated, items }: the week's headlines, and where their pictures are
@@ -73,6 +74,8 @@ export async function init(b) {
   state.documentsBase = data.documentsBase || "";
   state.documentsUpdated = data.documentsUpdated || null;
   state.documentsEditable = Boolean(data.documentsEditable);
+  state.meetings = data.meetings || [];
+  state.meetingsReady = Boolean(data.meetingsReady);
   state.logs = data.logs || [];
   state.logsReady = Boolean(data.logsReady);
   state.slack_suggestions = data.slack_suggestions || [];
@@ -111,7 +114,7 @@ function applyRemote({ table, eventType, new: row, old }) {
   if (table === "settings") {
     if (eventType === "DELETE") delete state.settings[old.key];
     else state.settings = { ...state.settings, [row.key]: row.value };
-  } else if (TABLES.includes(table) || table === "documents" || table === "logs" || table === "slack_suggestions") {
+  } else if (TABLES.includes(table) || table === "documents" || table === "meetings" || table === "logs" || table === "slack_suggestions") {
     if (eventType === "DELETE") state[table] = state[table].filter((r) => r.id !== old.id);
     else if (state[table].some((r) => r.id === row.id)) state[table] = state[table].map((r) => (r.id === row.id ? row : r));
     else state[table] = [...state[table], row];

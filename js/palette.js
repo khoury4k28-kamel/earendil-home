@@ -19,7 +19,7 @@ function items(extra, first) {
     ["New milestone", () => editRecord("milestones", null, { status: "upcoming", kind: "company" })],
     ["New target", () => editRecord("goals", null, {})],
   ].map(([label, run]) => ({ group: "Create", label, sub: "", run }));
-  const go = [["Home", "home"], ["Projects & Tasks", "work"], ["Teams", "teams"], ["CRM", "crm"], ["CRM map", "crm/map"], ["CRM list", "crm/list"], ["Project Tracker", "deals"], ["Documents", "docs"]]
+  const go = [["Home", "home"], ["Projects & Tasks", "work"], ["Calendar", "calendar"], ["Teams", "teams"], ["CRM", "crm"], ["CRM map", "crm/map"], ["CRM list", "crm/list"], ["Project Tracker", "deals"], ["Documents", "docs"]]
     .map(([label, id]) => ({ group: "Go to", label, sub: "", run: () => { location.hash = id; } }));
   const records = [
     ...state.deals.map((d) => ({ group: "Projects", label: d.name, sub: [stageLabel(d.stage), d.organisation].filter(Boolean).join(" · "), run: () => openDeal(d.id) })),

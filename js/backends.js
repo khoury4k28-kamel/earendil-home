@@ -34,7 +34,7 @@ export async function previewBackend(seedUrl, { documents, radar } = {}) {
     mode: "preview",
     seedMissing,
     me: { email: null, label: "Preview" },
-    async loadAll() { return { ...seed, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
+    async loadAll() { return { ...seed, meetings: seed.meetings || [], meetingsReady: true, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
     // Files added in preview live in this browser tab only.
     async signFiles() { return {}; },
     async putFile() {},
@@ -128,6 +128,8 @@ export function supabaseBackend(client, user) {
       const rows = await ok(client.from("settings").select("*"));
       out.settings = Object.fromEntries(rows.map((r) => [r.key, r.value]));
       const [radar, docs] = await Promise.all([liveRadar(client).catch(() => null), liveDocuments(client).catch(() => null)]);
+      // Meetings are an extra: until their table exists, the calendar shows tasks and dates only.
+      try { out.meetings = await ok(client.from("meetings").select("*")); out.meetingsReady = true; } catch { out.meetings = []; out.meetingsReady = false; }
       // The Log is an extra too: until its table exists, the hub opens without it.
       try { out.logs = await ok(client.from("logs").select("*")); out.logsReady = true; } catch { out.logs = []; out.logsReady = false; }
       // So is the Slack feed: what it suggests waits in its own table.
