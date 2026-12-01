@@ -97,6 +97,9 @@ export function fieldsFor(table, record = {}) {
     case "meetings": return [
       { key: "title", label: "Meeting", required: true, wide: true, placeholder: "What it's about" },
       { key: "on", label: "Put it on", type: "select", required: true, wide: true, options: record.calendars || [{ value: "mine", label: "My calendar" }] },
+      ...(record.canOpen ? [{ key: "sees", label: "Who sees it", type: "select", required: true, wide: true,
+        options: [{ value: "private", label: "Private: only you and the people in it" }, { value: "public", label: "Public: the whole company sees it and can ask to join" }],
+        hint: "For a meeting on your own calendar. A team's or the company's is seen by that team or by everyone." }] : []),
       { key: "date", label: "Day", type: "date", required: true },
       { key: "location", label: "Where", placeholder: "A room, an address or a city" },
       { key: "from", label: "Starts", type: "time", hint: "Leave empty for all day." },

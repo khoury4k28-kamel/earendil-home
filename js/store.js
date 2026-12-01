@@ -16,7 +16,7 @@ export const state = {
   fileUrls: {},                                                // storage path -> an address the browser can open
   files: { on: false, connected: false, error: null },         // document files kept in Microsoft 365: switched on? connected in this tab?
   online: [],                                                  // teammates with the hub open now: { email, active }
-  meetings: [], meetingsReady: false,                          // meetings on the calendar, and whether the database can hold them
+  meetings: [], meetingsReady: false, meetingsOpen: false,                          // meetings on the calendar, and whether the database can hold them
   logs: [], logsReady: false,                                  // the viewer's own log entries, and whether the database can hold them
   slack_suggestions: [], slackReady: false,                    // updates Slack messages imply, waiting for a person's yes or no
   radar: null, radarBase: "",                                  // { updated, items }: the week's headlines, and where their pictures are
@@ -76,6 +76,7 @@ export async function init(b) {
   state.documentsEditable = Boolean(data.documentsEditable);
   state.meetings = data.meetings || [];
   state.meetingsReady = Boolean(data.meetingsReady);
+  state.meetingsOpen = Boolean(data.meetingsOpen);
   state.logs = data.logs || [];
   state.logsReady = Boolean(data.logsReady);
   state.slack_suggestions = data.slack_suggestions || [];
@@ -143,6 +144,15 @@ export async function create(table, values) {
   emit();
   try { await backend.insert(table, row); } catch (err) { failed(err, before, table); return null; }
   return row;
+}
+// Ask to join someone's public meeting, or take the ask back.
+export async function askMeeting(id, on) {
+  const me = state.me.id;
+  if (!me) return false;
+  const before = state.meetings;
+  state.meetings = before.map((m) => (m.id === id ? { ...m, asked: on, asks: [...(m.asks || []).filter((x) => x !== me), ...(on ? [me] : [])] } : m));
+  emit();
+  try { await backend.askMeeting(id, on); return true; } catch (err) { failed(err, before, "meetings"); return false; }
 }
 export async function update(table, id, patch, { quiet = false } = {}) {
   const before = state[table];

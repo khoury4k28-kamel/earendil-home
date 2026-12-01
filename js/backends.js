@@ -34,12 +34,12 @@ export async function previewBackend(seedUrl, { documents, radar } = {}) {
     mode: "preview",
     seedMissing,
     me: { email: null, label: "Preview" },
-    async loadAll() { return { ...seed, meetings: seed.meetings || [], meetingsReady: true, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
+    async loadAll() { return { ...seed, meetings: seed.meetings || [], meetingsReady: true, meetingsOpen: true, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
     // Files added in preview live in this browser tab only.
     async signFiles() { return {}; },
     async putFile() {},
     async removeFiles() {},
-    async insert() {}, async update() {}, async remove() {}, async setSetting() {},
+    async insert() {}, async update() {}, async remove() {}, async setSetting() {}, async askMeeting() {},
     // Stand-in connections, so the screen can be tried. These keys open nothing.
     connector: (() => {
       let rows = [];
@@ -130,6 +130,14 @@ export function supabaseBackend(client, user) {
       const [radar, docs] = await Promise.all([liveRadar(client).catch(() => null), liveDocuments(client).catch(() => null)]);
       // Meetings are an extra: until their table exists, the calendar shows tasks and dates only.
       try { out.meetings = await ok(client.from("meetings").select("*")); out.meetingsReady = true; } catch { out.meetings = []; out.meetingsReady = false; }
+      // Private or public meetings, and asking to join, need two more columns.
+      // Someone outside a public meeting is sent only when and where it is and who is in it, never its link or notes.
+      try {
+        const mine = new Set(out.meetings.map((m) => m.id));
+        const open = await ok(client.rpc("public_meetings"));
+        out.meetings = [...out.meetings, ...open.filter((m) => !mine.has(m.id)).map((m) => ({ ...m, open: true, outline: true, contact_ids: [], asks: [] }))];
+        out.meetingsOpen = out.meetingsReady;
+      } catch { out.meetingsOpen = false; }
       // The Log is an extra too: until its table exists, the hub opens without it.
       try { out.logs = await ok(client.from("logs").select("*")); out.logsReady = true; } catch { out.logs = []; out.logsReady = false; }
       // So is the Slack feed: what it suggests waits in its own table.
@@ -152,6 +160,8 @@ export function supabaseBackend(client, user) {
     update: (table, id, patch) => ok(client.from(table).update(patch).eq("id", id)),
     remove: (table, id) => ok(client.from(table).delete().eq("id", id)),
     setSetting: (key, value) => ok(client.from("settings").upsert({ key, value })),
+    // Ask to join a public meeting, or take the ask back. The database only lets a person change their own name on the list.
+    async askMeeting(id, on) { if ((await ok(client.rpc("meeting_ask", { p_meeting: id, p_on: on }))) === false) throw new Error("not allowed"); },
     // Has the reader work out what a log entry means. It saves its suggestion
     // on the entry and returns it; a failure carries a short code.
     // AI-tool connections. The database makes each key and keeps only its

@@ -5,7 +5,7 @@
 // one exact moment, so each person sees it on their own clock.
 
 import { h, avatar, toast, refresh, openDialog, kv, parseDate, plural } from "../ui.js";
-import { state, byId, create, update, remove, personName } from "../store.js";
+import { state, byId, create, update, remove, askMeeting, personName } from "../store.js";
 import { openForm } from "../form.js";
 import { fieldsFor } from "../schema.js";
 import { editRecord, openPerson, openContact } from "../detail.js";
@@ -52,6 +52,16 @@ const canAddTo = (w) => Boolean(state.me.id && (w.kind === "mine" || (w.kind ===
 // A meeting is changed by whoever set it up, or by the lead of the calendar it is on.
 const canEdit = (m) => { const me = state.me.id; const on = placeOf(m);
   return Boolean(me && (m.owner_id === me || (on === "company" && isCompanyLead(me)) || (on === "team" && leadsTeam(me, m.team_id)))); };
+// A meeting on a person's own calendar is private (they and the people in it
+// see it) or public: the whole company sees it and anyone may ask to join.
+const firstName = (name) => String(name || "").trim().split(/\s+/)[0] || "";
+const isPublic = (m) => Boolean(state.meetingsOpen && m.open && placeOf(m) === "mine");
+const inIt = (m, id = state.me.id) => Boolean(id && (m.owner_id === id || (m.people_ids || []).includes(id)));
+// Someone looking at a public meeting they are not in sees when and where,
+// not the call link or the notes, until whoever set it up lets them in.
+const guest = (m) => isPublic(m) && !inIt(m);
+const asked = (m) => Boolean(state.me.id && (m.asked || (m.asks || []).includes(state.me.id)));
+const askers = (m) => (isPublic(m) && canEdit(m) ? (m.asks || []).map((x) => byId("people", x)).filter(Boolean) : []);
 // Can the viewer add a meeting to the calendar showing?
 const adding = () => meetingsReady() && canAddTo(who());
 const leadNames = (w) => (w.kind === "team" ? [byId("people", w.team.lead)?.name] : companyLeads().map((p) => p.name)).filter(Boolean);
@@ -131,13 +141,13 @@ function entries() {
   const to = iso(addDays(new Date(Math.max(new Date(cursor.getFullYear(), cursor.getMonth() + 1, 0), new Date())), 100));
   for (const series of state.meetings) {
     const on = placeOf(series);
-    if (!(on === "company" || (w.kind === "mine" && meetingFor(series, me)) || (w.kind === "team" && on === "team" && series.team_id === w.key))) continue;
+    if (!(on === "company" || (w.kind === "mine" && meetingFor(series, me)) || (w.kind === "team" && on === "team" && series.team_id === w.key) || (w.kind === "company" && isPublic(series)))) continue;
     for (const m of occurrences(series, from, to)) {
       const day = dayOf(m);
       if (!day) continue;
       const s = startOf(m);
       // One occurrence of a weekly meeting can't be moved by itself: the series is edited.
-      out.push({ key: "m:" + m.id + ":" + day, kind: "meeting", day, title: m.title, rec: m, start: s, end: endOf(m), sort: s ? pad(s.getHours()) + pad(s.getMinutes()) : "0000", fixed: !canEdit(series) || Boolean(m.series),
+      out.push({ key: "m:" + m.id + ":" + day, kind: "meeting", day, title: m.title, rec: m, start: s, end: endOf(m), sort: s ? pad(s.getHours()) + pad(s.getMinutes()) : "0000", fixed: !canEdit(series) || Boolean(m.series), flag: guest(series) ? "guest" : null,
         open: () => openMeeting(series.id, m), move: (to) => moveMeeting(series, to) });
     }
   }
@@ -200,14 +210,15 @@ const dropDay = (day) => ({
 // The form asks for a day and, if it has one, a start and an end on the
 // person's own clock. Those become one exact moment.
 function fromForm(v) {
-  const { date, from, to, belongs, on, repeat, ...rest } = v;
+  const { date, from, to, belongs, on, repeat, sees, ...rest } = v;
   const d = parseDate(date);
   const at = (hhmm) => { const [hh, mm] = hhmm.split(":").map(Number); return new Date(d.getFullYear(), d.getMonth(), d.getDate(), hh, mm); };
   const s = from ? at(from) : null;
   let e = s && to ? at(to) : null;
   if (s && e && e <= s) e = addDays(e, 1);   // ends after midnight
   const [kind, id] = String(belongs || "").split(/:(.*)/s);
-  return { ...rest, repeat: repeat || null, company_wide: on === "company", team_id: on === "company" || on === "mine" ? null : on, day: date, starts_at: s ? s.toISOString() : null, ends_at: s ? (e || new Date(s.getTime() + 60 * 60000)).toISOString() : null,
+  const open = on === "mine" && sees === "public";
+  return { ...rest, ...(state.meetingsOpen ? { open, ...(open ? {} : { asks: [] }) } : {}), repeat: repeat || null, company_wide: on === "company", team_id: on === "company" || on === "mine" ? null : on, day: date, starts_at: s ? s.toISOString() : null, ends_at: s ? (e || new Date(s.getTime() + 60 * 60000)).toISOString() : null,
     deal_id: kind === "deal" ? id : null, project_id: kind === "project" ? id : null };
 }
 export function editMeeting(meeting, defaults = {}) {
@@ -225,7 +236,7 @@ export function editMeeting(meeting, defaults = {}) {
   if (!calendars.some((c) => c.value === at)) calendars.push({ value: at, label: at === "company" ? "Company" : teamByKey(at)?.name || "Team" });
   const base = meeting || { people_ids: at === "mine" && me ? [me] : [], contact_ids: [], ...defaults };
   const s = startOf(base), e = s && endOf(base);
-  const record = { ...base, on: at, calendars, date: base.date || (meeting ? dayOf(base) : base.day) || today(), from: base.from || (s ? `${pad(s.getHours())}:${pad(s.getMinutes())}` : ""),
+  const record = { ...base, on: at, calendars, canOpen: state.meetingsOpen, sees: base.open ? "public" : "private", date: base.date || (meeting ? dayOf(base) : base.day) || today(), from: base.from || (s ? `${pad(s.getHours())}:${pad(s.getMinutes())}` : ""),
     to: base.to || (e ? `${pad(e.getHours())}:${pad(e.getMinutes())}` : ""), belongs: base.deal_id ? "deal:" + base.deal_id : base.project_id ? "project:" + base.project_id : "" };
   openForm({
     title: meeting ? "Edit meeting" : "Add meeting",
@@ -267,10 +278,24 @@ const safeLink = (url) => (/^https:\/\//i.test(String(url || "")) ? url : null);
 const isTeams = (url) => /^https:\/\/([a-z0-9-]+\.)*teams\.(microsoft|live)\.com\//i.test(String(url || ""));
 // The button that opens a meeting's call, wherever the meeting shows.
 const joinBtn = (m, cls = "cal-join", long = false) => {
-  const link = safeLink(m.link);
+  const link = !guest(m) && safeLink(m.link);
   return link && h("a", { class: cls, href: link, target: "_blank", rel: "noopener noreferrer", title: isTeams(link) ? "Open the meeting in Microsoft Teams" : "Open the call",
     onclick: (ev) => ev.stopPropagation() }, long && isTeams(link) ? "Join on Teams" : "Join");
 };
+
+// Whoever set a public meeting up says yes or no to someone who asked to join.
+function answer(m, p, yes) {
+  const before = { people_ids: m.people_ids || [], asks: m.asks || [] };
+  const asks = before.asks.filter((x) => x !== p.id);
+  update("meetings", m.id, yes ? { people_ids: [...new Set([...before.people_ids, p.id])], asks } : { asks });
+  toast(yes ? `${firstName(p.name)} is in "${m.title}".` : `${firstName(p.name)} wasn't added to "${m.title}".`, ["Undo", () => update("meetings", m.id, before)]);
+}
+async function ask(m, on) {
+  if (await askMeeting(m.id, on)) toast(on ? `Asked ${firstName(personName(m.owner_id)) || "the organiser"} to join "${m.title}".` : "You're no longer asking to join.");
+}
+const yesNo = (m, p, after = () => {}) => h("span", { class: "cal-req__btns" },
+  h("button", { class: "btn btn--small btn--primary", type: "button", onclick: () => { after(); answer(m, p, true); } }, "Add"),
+  h("button", { class: "btn btn--small", type: "button", onclick: () => { after(); answer(m, p, false); } }, "No"));
 
 export function openMeeting(id, occurrence) {
   const series = byId("meetings", id);
@@ -279,7 +304,10 @@ export function openMeeting(id, occurrence) {
   const people = (m.people_ids || []).map((x) => byId("people", x)).filter(Boolean);
   const outside = (m.contact_ids || []).map((x) => byId("contacts", x)).filter(Boolean);
   const work = workOf(m);
-  const link = safeLink(m.link);
+  const g = guest(series);
+  const link = !g && safeLink(m.link);
+  const waiting = askers(series);
+  const organiser = firstName(personName(series.owner_id)) || "the organiser";
   let close = () => {};
   const go = (fn) => () => { close(); fn(); };
   close = openDialog({
@@ -291,7 +319,10 @@ export function openMeeting(id, occurrence) {
       [isTeams(link) ? "Teams" : "Link", link && h("div", { class: "mt-link" },
         h("a", { class: "link", href: link, target: "_blank", rel: "noopener noreferrer" }, isTeams(link) ? "Join on Microsoft Teams" : "Join the call"),
         h("button", { class: "btn btn--small", type: "button", onclick: () => navigator.clipboard.writeText(link).then(() => toast("Link copied."), () => toast("The link couldn't be copied.")) }, "Copy link"))],
-      ["Calendar", placeOf(m) === "company" ? "Company" : placeOf(m) === "team" ? teamByKey(m.team_id)?.name || "Team" : m.owner_id === state.me.id ? "Mine" : `${personName(m.owner_id) || "A teammate"}'s`],
+      ["Calendar", placeOf(m) === "company" ? "Company" : placeOf(m) === "team" ? teamByKey(m.team_id)?.name || "Team" : `${m.owner_id === state.me.id ? "Mine" : `${personName(m.owner_id) || "A teammate"}'s`}${state.meetingsOpen ? (isPublic(series) ? " · public" : " · private") : ""}`],
+      ["Asked to join", waiting.length > 0 && h("div", { class: "mt-who" }, waiting.map((p) => h("div", { class: "cal-req" },
+        avatar(p.name, "s"), h("span", { class: "cal-req__main" }, p.name), yesNo(series, p, () => close()))))],
+      ["To join", g && h("div", { class: "muted" }, asked(series) ? `You asked ${organiser}. The call link and notes show once you're added.` : `Ask ${organiser}. The call link and notes show once you're added.`)],
       ["Who", people.length > 0 && h("div", { class: "mt-who" },
         people.map((p) => h("button", { class: "mt-person", type: "button", onclick: go(() => openPerson(p.id)) },
           avatar(p.name, "s"), h("span", null, p.name), theirTime(m, p) && h("span", { class: "muted small" }, theirTime(m, p)))))],
@@ -299,10 +330,13 @@ export function openMeeting(id, occurrence) {
         h("span", null, c.name), c.organisation && c.organisation !== c.name && h("span", { class: "muted small" }, c.organisation))))],
       ["Project", work && h("a", { class: "link", href: `#work/${work.kind}:${work.id}`, onclick: () => close() }, work.name)],
       ["Set up by", personName(m.owner_id)],
-      ["Notes", m.notes && h("div", { class: "prose" }, m.notes)],
+      ["Notes", !g && m.notes && h("div", { class: "prose" }, m.notes)],
     ])),
     foot: [h("div", { class: "actions" }), h("div", { class: "actions" },
       canEdit(series) && h("button", { class: "btn", type: "button", onclick: go(() => editMeeting(series)) }, series.repeat ? "Edit every week" : "Edit"),
+      g && state.me.id && (asked(series)
+        ? h("button", { class: "btn", type: "button", onclick: go(() => ask(series, false)) }, "Asked · take it back")
+        : h("button", { class: "btn btn--primary", type: "button", onclick: go(() => ask(series, true)) }, "Ask to join")),
       joinBtn(m, "btn btn--primary", true))],
   });
 }
@@ -332,7 +366,7 @@ function line(e) {
       mark(e),
       h("span", { class: "cal-line__main" },
         h("span", { class: "cal-line__title" }, e.title),
-        h("span", { class: "cal-line__sub" }, m ? [e.start && `until ${clock(e.end)}`, m.location].filter(Boolean).join(" · ") : e.sub || kindWord(e))),
+        h("span", { class: "cal-line__sub" }, m ? [e.flag === "guest" && `${firstName(personName(m.owner_id)) || "A teammate"}'s${asked(m) ? ", asked" : ""}`, e.start && `until ${clock(e.end)}`, m.location].filter(Boolean).join(" · ") : e.sub || kindWord(e))),
       m && faces(m)),
     m && joinBtn(m));
 }
@@ -457,6 +491,20 @@ function upNext(list) {
     [...groups.keys()].map((d) => h("section", { class: "cal-day" }, dayLabel(d), h("div", { class: "cal-lines" }, groups.get(d).map(line)))));
 }
 
+// ---------- asked to join: people waiting on the viewer's public meetings ----------
+function requests() {
+  const rows = state.meetings.flatMap((m) => askers(m).map((p) => ({ m, p })));
+  if (!rows.length) return null;
+  return h("section", { class: "cal-rail__sec", "aria-label": "Asked to join" },
+    h("h2", { class: "eyebrow" }, `Asked to join · ${rows.length}`),
+    rows.map(({ m, p }) => h("div", { class: "cal-req" },
+      avatar(p.name, "s"),
+      h("button", { class: "cal-req__main", type: "button", onclick: () => openMeeting(m.id) },
+        h("span", { class: "cal-line__title" }, p.name),
+        h("span", { class: "cal-line__sub" }, `${m.title} · ${m.repeat === "weekly" ? "every week" : whenText(m)}`)),
+      yesNo(m, p))));
+}
+
 // ---------- no date yet: open tasks from Projects & Tasks, waiting for a day ----------
 // Each drags onto a day (or takes a date typed on its row). A task dragged
 // back here loses its date.
@@ -517,7 +565,7 @@ function step(n) {
 export function render() {
   const list = entries();
   const map = byDay(list);
-  const parts = [upNext(list), tray(list)].filter(Boolean);
+  const parts = [requests(), upNext(list), tray(list)].filter(Boolean);
   const rail = parts.length > 0 && h("aside", { class: "cal-rail" }, parts);
   const seg = (id, label) => h("button", { type: "button", "aria-pressed": String(view === id), onclick: () => { view = id; keep(); refresh(); } }, label);
   return h("main", { class: "page page--cal" },

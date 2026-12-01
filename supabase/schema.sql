@@ -849,3 +849,41 @@ create policy "meetings: change mine or my calendar's" on public.meetings for up
   with check ((select public.can_write()) and public.meeting_placeable(owner_id, team_id, company_wide));
 create policy "meetings: delete mine or my calendar's" on public.meetings for delete to authenticated
   using ((select public.can_write()) and (owner_id = (select public.my_person_id()) or public.meeting_placeable(owner_id, team_id, company_wide)));
+
+-- ---------------------------------------------------------------- meetings: private or public, and asking to join
+-- A meeting on a person's own calendar is private (only they and the people
+-- in it see it) or public: the whole company sees that it is on, and anyone
+-- may ask to join. Whoever set it up says yes or no. `asks` holds who is
+-- waiting. Someone outside a public meeting never reads its row: they get
+-- public_meetings(), which leaves out the call link, the notes, the outside
+-- contacts and who else has asked.
+alter table public.meetings add column if not exists open boolean not null default false;
+alter table public.meetings add column if not exists asks text[] not null default '{}';
+
+create or replace function public.public_meetings()
+returns table (id text, title text, day date, starts_at timestamptz, ends_at timestamptz, location text,
+               owner_id text, people_ids text[], repeat text, tz text, asked boolean)
+language sql stable security definer set search_path = '' as $$
+  select m.id, m.title, m.day, m.starts_at, m.ends_at, m.location, m.owner_id, m.people_ids, m.repeat, m.tz,
+         coalesce((select public.my_person_id()) = any (m.asks), false)
+  from public.meetings m
+  where (select public.is_member()) and m.open and m.team_id is null and not m.company_wide;
+$$;
+revoke execute on function public.public_meetings() from public, anon;
+grant execute on function public.public_meetings() to authenticated;
+
+-- Ask to join a public meeting, or take the ask back. The only thing someone
+-- outside a meeting can change on it is their own name on its list.
+create or replace function public.meeting_ask(p_meeting text, p_on boolean)
+returns boolean language plpgsql security definer set search_path = '' as $$
+declare me text := public.my_person_id();
+begin
+  if me is null or not public.can_write() then return false; end if;
+  update public.meetings m
+     set asks = case when p_on then array_append(array_remove(m.asks, me), me) else array_remove(m.asks, me) end
+   where m.id = p_meeting and m.open and m.team_id is null and not m.company_wide
+     and m.owner_id is distinct from me and not (me = any (m.people_ids));
+  return found;
+end $$;
+revoke execute on function public.meeting_ask(text, boolean) from public, anon;
+grant execute on function public.meeting_ask(text, boolean) to authenticated;
