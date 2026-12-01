@@ -447,8 +447,9 @@ function listView(map) {
 
 // ---------- up next: the coming meetings on this calendar ----------
 function upNext(list) {
-  const now = new Date();
-  const next = list.filter((e) => e.kind === "meeting" && (e.start ? e.end > now : e.day >= today())).slice(0, 5);
+  // The next seven days only, so a meeting that repeats shows once.
+  const now = new Date(), until = iso(addDays(now, 7));
+  const next = list.filter((e) => e.kind === "meeting" && e.day <= until && (e.start ? e.end > now : e.day >= today()));
   if (!next.length) return null;
   const groups = byDay(next);
   return h("section", { class: "cal-rail__sec", "aria-label": "Up next" },
