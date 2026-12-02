@@ -893,14 +893,16 @@ grant execute on function public.meeting_ask(text, boolean) to authenticated;
 -- hub reads Outlook in their browser and stores nothing but what they add.
 -- outlook_id is Outlook's own id for the meeting (the same for everyone
 -- invited), so the hub can tell a teammate it is here already. Knowing the id
--- means being invited: the answer names who put it on the hub, nothing more.
+-- means being invited: the answer names who put it on the hub, nothing more
+-- (not the hub's own id for the meeting, and nothing from inside it).
 alter table public.meetings add column if not exists outlook_id text;
 create index if not exists meetings_outlook on public.meetings (outlook_id) where outlook_id is not null;
 
-create or replace function public.outlook_known(p_ids text[])
-returns table (outlook_id text, id text, owner_id text)
+drop function if exists public.outlook_known(text[]);
+create function public.outlook_known(p_ids text[])
+returns table (outlook_id text, owner_id text)
 language sql stable security definer set search_path = '' as $$
-  select m.outlook_id, m.id, m.owner_id
+  select m.outlook_id, m.owner_id
   from public.meetings m
   where (select public.is_member()) and m.outlook_id = any ((coalesce(p_ids, '{}'::text[]))[1:200]);
 $$;
