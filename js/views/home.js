@@ -27,6 +27,7 @@ import { workOf, nextStep, allWork, isLive, isActive, isOn, tasksOf, taskOrder }
 import { stageLabel } from "../schema.js";
 import { findCountry, findCountries, personPlace } from "../places.js";
 import { openSuggestions, suggestionRow } from "../slack.js";
+import { outlookBox } from "./calendar.js";
 
 let showAll = false;
 let reconnectAll = false;
@@ -706,7 +707,7 @@ export function render() {
     h("div", { class: "home__main" },
       claim(),
       today(top), fromSlack(), yourWork(rest, hiddenCount), assignedTasks(), reconnect(rest), upForGrabs(rest), changes(), goals(),
-      !news && dates, tidy(),
+      !news && outlookBox(), !news && dates, tidy(),
       h("button", { class: "missionline", type: "button", onclick: openAbout, title: "Mission, values and what we sell" }, (mission || "Write the mission") + " →")),
-    news && h("div", { class: "home__rail" }, news, dates));
+    news && h("div", { class: "home__rail" }, news, outlookBox(), dates));
 }

@@ -34,12 +34,12 @@ export async function previewBackend(seedUrl, { documents, radar } = {}) {
     mode: "preview",
     seedMissing,
     me: { email: null, label: "Preview" },
-    async loadAll() { return { ...seed, meetings: seed.meetings || [], meetingsReady: true, meetingsOpen: true, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
+    async loadAll() { return { ...seed, meetings: seed.meetings || [], meetingsReady: true, meetingsOpen: true, meetingsOutlook: true, logs: [], logsReady: true, slack_suggestions: [], slackReady: true, documentsEditable: true }; },
     // Files added in preview live in this browser tab only.
     async signFiles() { return {}; },
     async putFile() {},
     async removeFiles() {},
-    async insert() {}, async update() {}, async remove() {}, async setSetting() {}, async askMeeting() {},
+    async insert() {}, async update() {}, async remove() {}, async setSetting() {}, async askMeeting() {}, async outlookKnown() { return []; },
     // Stand-in connections, so the screen can be tried. These keys open nothing.
     connector: (() => {
       let rows = [];
@@ -138,6 +138,8 @@ export function supabaseBackend(client, user) {
         out.meetings = [...out.meetings, ...open.filter((m) => !mine.has(m.id)).map((m) => ({ ...m, open: true, outline: true, contact_ids: [], asks: [] }))];
         out.meetingsOpen = out.meetingsReady;
       } catch { out.meetingsOpen = false; }
+      // Meetings brought in from Outlook carry Outlook's own id for them.
+      try { await ok(client.rpc("outlook_known", { p_ids: [] })); out.meetingsOutlook = out.meetingsReady; } catch { out.meetingsOutlook = false; }
       // The Log is an extra too: until its table exists, the hub opens without it.
       try { out.logs = await ok(client.from("logs").select("*")); out.logsReady = true; } catch { out.logs = []; out.logsReady = false; }
       // So is the Slack feed: what it suggests waits in its own table.
@@ -161,6 +163,8 @@ export function supabaseBackend(client, user) {
     remove: (table, id) => ok(client.from(table).delete().eq("id", id)),
     setSetting: (key, value) => ok(client.from("settings").upsert({ key, value })),
     // Ask to join a public meeting, or take the ask back. The database only lets a person change their own name on the list.
+    // Which of these Outlook meetings are on the hub already, whoever put them there.
+    outlookKnown: (ids) => ok(client.rpc("outlook_known", { p_ids: ids.slice(0, 200) })),
     async askMeeting(id, on) { if ((await ok(client.rpc("meeting_ask", { p_meeting: id, p_on: on }))) === false) throw new Error("not allowed"); },
     // Has the reader work out what a log entry means. It saves its suggestion
     // on the entry and returns it; a failure carries a short code.

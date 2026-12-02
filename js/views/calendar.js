@@ -5,7 +5,8 @@
 // one exact moment, so each person sees it on their own clock.
 
 import { h, avatar, toast, refresh, openDialog, kv, parseDate, plural } from "../ui.js";
-import { state, byId, create, update, remove, askMeeting, personName } from "../store.js";
+import { state, byId, create, update, remove, askMeeting, personName, connectFiles } from "../store.js";
+import { outlookOn, outlookStatus, loadOutlook, suggestions, dismiss } from "../outlook.js";
 import { openForm } from "../form.js";
 import { fieldsFor } from "../schema.js";
 import { editRecord, openPerson, openContact } from "../detail.js";
@@ -248,7 +249,8 @@ export function editMeeting(meeting, defaults = {}) {
       // A weekly meeting holds its time in the zone it was first set in.
       values.tz = values.repeat ? meeting?.tz || deviceZone() || null : null;
       if (meeting) return update("meetings", meeting.id, values);
-      const row = await create("meetings", { owner_id: me, ...values });
+      // A meeting brought in from Outlook keeps Outlook's id for it.
+      const row = await create("meetings", { owner_id: me, ...values, ...(defaults.keep || {}) });
       // Show the calendar it went on, at its day.
       if (row) { scope = row.company_wide ? "company" : row.team_id ? "team:" + row.team_id : "mine"; keep(); cursor = parseDate(dayOf(row)); refresh(); }
       return row;
@@ -505,6 +507,45 @@ function requests() {
       yesNo(m, p))));
 }
 
+// ---------- from your Outlook: meetings there that aren't on the hub ----------
+// Shown on the Calendar and on Home. Add opens the meeting form, filled in, so
+// the person chooses private or public; nothing is kept about the rest.
+let outlookAll = false;
+const OUTLOOK = 4;
+export function outlookBox() {
+  if (!outlookOn()) return null;
+  loadOutlook();
+  const st = outlookStatus();
+  const head = (n) => h("h2", { class: "eyebrow" }, n ? `From your Outlook · ${n}` : "From your Outlook");
+  const wrap = (...kids) => h("section", { class: "cal-rail__sec cal-outlook", "aria-label": "From your Outlook" }, ...kids);
+  if (st.status === "idle" || st.status === "loading") return wrap(head(0), h("div", { class: "muted small" }, "Reading your Outlook calendar…"));
+  if (st.status === "disconnected") return wrap(head(0),
+    h("div", { class: "muted small" }, st.error || "Connect to see your Outlook meetings here and put the ones you choose on the hub."),
+    h("button", { class: "btn btn--small btn--primary", type: "button", onclick: () => connectFiles() }, "Connect to Microsoft"));
+  if (st.status === "error") return wrap(head(0), h("div", { class: "muted small" }, st.error),
+    h("button", { class: "btn btn--small", type: "button", onclick: () => loadOutlook({ force: true }) }, "Try again"));
+  const rows = suggestions();
+  if (!rows.length) return null;
+  const when = (r) => [r.repeat ? `Every ${DAYS_LONG[((r.starts_at ? new Date(r.starts_at) : parseDate(r.day)).getDay() + 6) % 7]}` : short(r.starts_at ? new Date(r.starts_at) : parseDate(r.day)),
+    r.starts_at ? `${clock(new Date(r.starts_at))}–${clock(new Date(r.ends_at))}` : "all day", r.oneOf && "this date only"].filter(Boolean).join(" · ");
+  const add = (r) => editMeeting(null, { on: "mine", title: r.title, day: r.day, starts_at: r.starts_at, ends_at: r.ends_at, location: r.location, link: r.link,
+    people_ids: r.people_ids, contact_ids: r.contact_ids, repeat: r.repeat, keep: { outlook_id: r.key, source: "outlook" } });
+  const bring = (r) => { const m = r.meeting; const before = { title: m.title, day: m.day, starts_at: m.starts_at, ends_at: m.ends_at };
+    update("meetings", m.id, { title: r.title, day: r.day, starts_at: r.starts_at, ends_at: r.ends_at });
+    toast(`"${r.title}" now matches Outlook.`, ["Undo", () => update("meetings", m.id, before)]); };
+  const shown = outlookAll ? rows : rows.slice(0, OUTLOOK);
+  return wrap(head(rows.length),
+    shown.map((r) => h("div", { class: "cal-req" },
+      h("span", { class: "cal-req__main" },
+        h("span", { class: "cal-line__title" }, r.title),
+        h("span", { class: "cal-line__sub" }, r.state === "there" ? `On the hub already, from ${firstName(personName(r.owner_id)) || "a teammate"}` : r.state === "changed" ? `Changed in Outlook · ${when(r)}` : when(r))),
+      h("span", { class: "cal-req__btns" },
+        r.state === "new" && h("button", { class: "btn btn--small btn--primary", type: "button", onclick: () => add(r) }, "Add"),
+        r.state === "changed" && h("button", { class: "btn btn--small btn--primary", type: "button", onclick: () => bring(r) }, "Update"),
+        h("button", { class: "btn btn--small", type: "button", "aria-label": `Dismiss ${r.title}`, title: "Dismiss", onclick: () => { dismiss(r.key); toast("Dismissed.", ["Undo", () => dismiss(r.key, false)]); } }, "×")))),
+    rows.length > OUTLOOK && h("button", { class: "link small", type: "button", onclick: () => { outlookAll = !outlookAll; refresh(); } }, outlookAll ? "Show fewer" : `Show all ${rows.length}`));
+}
+
 // ---------- no date yet: open tasks from Projects & Tasks, waiting for a day ----------
 // Each drags onto a day (or takes a date typed on its row). A task dragged
 // back here loses its date.
@@ -565,7 +606,7 @@ function step(n) {
 export function render() {
   const list = entries();
   const map = byDay(list);
-  const parts = [requests(), upNext(list), tray(list)].filter(Boolean);
+  const parts = [requests(), outlookBox(), upNext(list), tray(list)].filter(Boolean);
   const rail = parts.length > 0 && h("aside", { class: "cal-rail" }, parts);
   const seg = (id, label) => h("button", { type: "button", "aria-pressed": String(view === id), onclick: () => { view = id; keep(); refresh(); } }, label);
   return h("main", { class: "page page--cal" },
@@ -573,7 +614,7 @@ export function render() {
       h("h1", { class: "cal-title" }, title()),
       h("div", { class: "cal-nav" },
         h("button", { class: "cal-arrow", type: "button", "aria-label": view === "week" ? "Previous week" : "Previous month", onclick: () => step(-1) }, "‹"),
-        h("button", { class: "btn btn--small", type: "button", onclick: () => { cursor = new Date(); refresh(); } }, "Today"),
+        h("button", { class: "btn btn--small", type: "button", title: view === "week" ? "Go to this week" : "Go to this month", onclick: () => { cursor = new Date(); refresh(); } }, view === "week" ? "This week" : "This month"),
         h("button", { class: "cal-arrow", type: "button", "aria-label": view === "week" ? "Next week" : "Next month", onclick: () => step(1) }, "›")),
       h("div", { class: "cal-head__end" },
         h("div", { class: "seg", role: "group", "aria-label": "View" }, seg("month", "Month"), seg("week", "Week"), seg("list", "List")),

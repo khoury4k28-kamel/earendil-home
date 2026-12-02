@@ -16,7 +16,7 @@ export const state = {
   fileUrls: {},                                                // storage path -> an address the browser can open
   files: { on: false, connected: false, error: null },         // document files kept in Microsoft 365: switched on? connected in this tab?
   online: [],                                                  // teammates with the hub open now: { email, active }
-  meetings: [], meetingsReady: false, meetingsOpen: false,                          // meetings on the calendar, and whether the database can hold them
+  meetings: [], meetingsReady: false, meetingsOpen: false, meetingsOutlook: false,                          // meetings on the calendar, and whether the database can hold them
   logs: [], logsReady: false,                                  // the viewer's own log entries, and whether the database can hold them
   slack_suggestions: [], slackReady: false,                    // updates Slack messages imply, waiting for a person's yes or no
   radar: null, radarBase: "",                                  // { updated, items }: the week's headlines, and where their pictures are
@@ -77,6 +77,7 @@ export async function init(b) {
   state.meetings = data.meetings || [];
   state.meetingsReady = Boolean(data.meetingsReady);
   state.meetingsOpen = Boolean(data.meetingsOpen);
+  state.meetingsOutlook = Boolean(data.meetingsOutlook);
   state.logs = data.logs || [];
   state.logsReady = Boolean(data.logsReady);
   state.slack_suggestions = data.slack_suggestions || [];
@@ -89,6 +90,7 @@ export async function init(b) {
   // browser that has connected before reconnects quietly (it leaves for
   // Microsoft and comes straight back); the files then load in the background.
   ms.setup(state.settings.microsoft_files);
+  ms.setupCalendar(state.settings.microsoft_calendar);
   if (state.mode === "live" && ms.autoConnect(b.me.email)) return;
   loadMsFiles();
   b.onChange(applyRemote);
@@ -125,6 +127,7 @@ function applyRemote({ table, eventType, new: row, old }) {
     signDocuments().then((added) => added && emit());
     if (state.files.connected && state.documents.some((d) => isMs(d.file) && !state.fileUrls[d.thumb])) loadMsFiles();
   }
+  if (table === "settings" && (row || old).key === "microsoft_calendar") ms.setupCalendar(state.settings.microsoft_calendar);
   if (table === "settings" && (row || old).key === "microsoft_files") { ms.setup(state.settings.microsoft_files); loadMsFiles(); }
 }
 
@@ -144,6 +147,11 @@ export async function create(table, values) {
   emit();
   try { await backend.insert(table, row); } catch (err) { failed(err, before, table); return null; }
   return row;
+}
+// Which of these Outlook meetings are on the hub already (null if that can't be told).
+export async function outlookKnown(ids) {
+  if (!ids.length) return [];
+  try { return await backend.outlookKnown(ids); } catch (err) { console.error(err); return null; }
 }
 // Ask to join someone's public meeting, or take the ask back.
 export async function askMeeting(id, on) {

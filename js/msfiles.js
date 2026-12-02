@@ -11,7 +11,9 @@
 
 const GRAPH = "https://graph.microsoft.com/v1.0";
 const LOGIN = "https://login.microsoftonline.com";
-const SCOPE = "https://graph.microsoft.com/Sites.Selected offline_access";
+// What the hub asks Microsoft for depends on what is switched on: the document
+// library, the person's own calendar (read only), or both.
+const SCOPES = { files: "https://graph.microsoft.com/Sites.Selected", calendar: "https://graph.microsoft.com/Calendars.Read" };
 const TOKEN = "ms-files";            // this tab: { access, exp, refresh }
 const PENDING = "ms-files-pending";  // this tab, while away at Microsoft
 const RESULT = "ms-files-result";    // this tab: why the last connect failed
@@ -23,6 +25,7 @@ const SITE = /^[a-z0-9.-]+,[0-9a-f-]{36},[0-9a-f-]{36}$/i;
 const FOLDER = /^[^"*:<>?\\|#%]{1,120}$/;
 
 let cfg = null;
+let cal = null;
 let driveId = null;
 
 // Settings are typed by a person, and their values end up inside addresses, so
@@ -36,6 +39,14 @@ export function setup(value) {
   driveId = null;
 }
 export const on = () => Boolean(cfg);
+// Reading the person's own Outlook calendar needs only the tenant and the app.
+export function setupCalendar(value) {
+  const v = value && typeof value === "object" ? value : {};
+  cal = GUID.test(v.tenant || "") && GUID.test(v.client || "") ? { tenant: v.tenant, client: v.client } : null;
+}
+export const calendarOn = () => Boolean(cal);
+const app = () => cfg || cal;
+const scope = () => [cfg && SCOPES.files, cal && SCOPES.calendar, "offline_access"].filter(Boolean).join(" ");
 
 const read = (store, key) => { try { return JSON.parse(store.getItem(key) || "null"); } catch { return null; } };
 const write = (store, key, value) => { try { store.setItem(key, JSON.stringify(value)); } catch { /* storage may be blocked */ } };
@@ -49,25 +60,26 @@ const random = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
 // Leaves for Microsoft. "silent" asks it to come straight back without showing
 // anything, which works while the person is still signed in there.
 export async function connect({ silent = false, hint = null } = {}) {
-  if (!cfg) return;
+  const a = app();
+  if (!a) return;
   const verifier = random(48);
   const state = random(18);
   const challenge = b64url(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))));
-  write(sessionStorage, PENDING, { verifier, state, back: location.href, tenant: cfg.tenant, client: cfg.client });
+  write(sessionStorage, PENDING, { verifier, state, back: location.href, tenant: a.tenant, client: a.client, scope: scope() });
   const query = new URLSearchParams({
-    client_id: cfg.client, response_type: "code", response_mode: "query", redirect_uri: redirectUri(),
-    scope: SCOPE, state, code_challenge: challenge, code_challenge_method: "S256",
+    client_id: a.client, response_type: "code", response_mode: "query", redirect_uri: redirectUri(),
+    scope: scope(), state, code_challenge: challenge, code_challenge_method: "S256",
   });
   if (hint) query.set("login_hint", hint);
   if (silent) query.set("prompt", "none");
-  location.assign(`${LOGIN}/${cfg.tenant}/oauth2/v2.0/authorize?${query}`);
+  location.assign(`${LOGIN}/${a.tenant}/oauth2/v2.0/authorize?${query}`);
 }
 
 // Once per tab, and only in a browser that has connected before: a first
 // connect is always a button, so a set-up mistake can't strand anyone on a
 // Microsoft error page when the hub opens.
 export function autoConnect(hint) {
-  if (!cfg || read(sessionStorage, TOKEN) || !read(localStorage, KNOWN) || read(sessionStorage, TRIED)) return false;
+  if (!app() || read(sessionStorage, TOKEN) || !read(localStorage, KNOWN) || read(sessionStorage, TRIED)) return false;
   write(sessionStorage, TRIED, 1);
   connect({ silent: true, hint });
   return true;
@@ -77,7 +89,7 @@ async function tokenRequest(tenant, fields) {
   const res = await fetch(`${LOGIN}/${tenant}/oauth2/v2.0/token`, { method: "POST", body: new URLSearchParams(fields) });
   const body = await res.json().catch(() => ({}));
   if (!res.ok || !body.access_token) throw Object.assign(new Error("Microsoft refused the token request"), { code: body.error || "token" });
-  write(sessionStorage, TOKEN, { access: body.access_token, exp: Date.now() + (Number(body.expires_in) || 3000) * 1000, refresh: body.refresh_token || null });
+  write(sessionStorage, TOKEN, { access: body.access_token, exp: Date.now() + (Number(body.expires_in) || 3000) * 1000, refresh: body.refresh_token || null, scope: fields.scope });
   return body.access_token;
 }
 
@@ -95,7 +107,7 @@ export async function finish() {
     try {
       await tokenRequest(pending.tenant, {
         client_id: pending.client, grant_type: "authorization_code", code: q.get("code") || "",
-        redirect_uri: redirectUri(), code_verifier: pending.verifier, scope: SCOPE,
+        redirect_uri: redirectUri(), code_verifier: pending.verifier, scope: pending.scope || `${SCOPES.files} offline_access`,
       });
       write(localStorage, KNOWN, 1);
     } catch (err) { problem = err.code || "token"; }
@@ -119,30 +131,36 @@ export function takeError() {
 }
 
 let renewing = null;
-async function token() {
+async function token(need = SCOPES.files) {
   const t = read(sessionStorage, TOKEN);
-  if (!t || !cfg) return null;
+  const a = app();
+  if (!t || !a) return null;
+  // A token from before something was switched on doesn't cover it: the person connects again.
+  const has = t.scope || `${SCOPES.files} offline_access`;
+  if (!has.split(" ").includes(need)) return null;
   if (t.exp - Date.now() > 60000) return t.access;
   if (!t.refresh) { drop(sessionStorage, TOKEN); return null; }
-  renewing = renewing || tokenRequest(cfg.tenant, { client_id: cfg.client, grant_type: "refresh_token", refresh_token: t.refresh, scope: SCOPE })
+  renewing = renewing || tokenRequest(a.tenant, { client_id: a.client, grant_type: "refresh_token", refresh_token: t.refresh, scope: has })
     .catch(() => { drop(sessionStorage, TOKEN); return null; })
     .finally(() => { renewing = null; });
   return renewing;
 }
-export const connected = async () => Boolean(await token());
+export const connected = async (kind = "files") => Boolean(await token(SCOPES[kind]));
 export function forget() { drop(sessionStorage, TOKEN); drop(sessionStorage, TRIED); drop(localStorage, KNOWN); }
 
 // ---------- the library ----------
-async function graph(path, { method = "GET", body = null, type = null } = {}) {
-  const access = await token();
+async function graph(path, { method = "GET", body = null, type = null, headers = {}, need = SCOPES.files } = {}) {
+  const access = await token(need);
   if (!access) throw Object.assign(new Error("Not connected to Microsoft"), { code: "disconnected" });
   const res = await fetch(path.startsWith("https://") ? path : GRAPH + path, {
-    method, body, headers: { Authorization: "Bearer " + access, ...(type ? { "Content-Type": type } : {}) },
+    method, body, headers: { Authorization: "Bearer " + access, ...(type ? { "Content-Type": type } : {}), ...headers },
   });
   if (res.status === 401) drop(sessionStorage, TOKEN);
   if (!res.ok) throw Object.assign(new Error(`Microsoft answered ${res.status}`), { code: res.status });
   return res.status === 204 ? null : res.json();
 }
+// Reads from the signed-in person's own calendar. Times come back in UTC.
+export const calendarGet = (path) => graph(path, { need: SCOPES.calendar, headers: { Prefer: 'outlook.timezone="UTC"' } });
 async function drive() {
   if (!driveId) driveId = (await graph(`/sites/${cfg.site}/drive?$select=id`)).id;
   return driveId;
